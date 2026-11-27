@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from .auth import AuthContext, get_current_user
 from .config import get_settings
 from .database import get_db
+from .staff_pin import matching_staff
 from .device_auth import (DEVICE_COOKIE, SESSION_COOKIE, COOKIE_PATH, access_hash, aware, check_origin, check_csrf, clear_session, csrf_token,
                           device_for_token, digest, eligible_member, seal, secret, session_user, set_cookie, unseal)
 from .models import Branch, Business, PairedDevice, StaffMember, StaffMemberBranch, utcnow
@@ -39,7 +40,7 @@ class Activate(PairingToken):
 
 
 class PinLogin(BaseModel):
-    member_id: int
+    member_id: int | None = None
     pin: SecretStr = Field(min_length=4, max_length=4)
 
 
@@ -248,15 +249,26 @@ def login(payload: PinLogin, request: Request, response: Response, idempotency_k
     if previous:
         if previous.get("failed"):
             raise HTTPException(401, "PIN incorrecto")
-        member, roles = eligible_member(db, device, payload.member_id)
+        member, roles = eligible_member(db, device, previous.get("member_id", payload.member_id))
         if device.staff_session_hash != digest(previous["session"]) or device.session_access_hash != access_hash(member, roles) or aware(device.staff_session_expires_at) <= utcnow():
             raise HTTPException(409, "Esta sesión ya no está vigente. Ingresa nuevamente tu PIN")
         set_cookie(response, SESSION_COOKIE, previous["session"], device.staff_session_expires_at)
         return {"authenticated": True}
     if device.pin_locked_until and aware(device.pin_locked_until) > utcnow():
         raise HTTPException(429, "Demasiados intentos. Espera diez minutos")
-    member, roles = eligible_member(db, device, payload.member_id)
-    if not verify_staff_pin(db, member, pin):
+    matches, lookup = matching_staff(db, device.business_id, pin)
+    candidate_id = matches[0].id if len(matches) == 1 else None
+    # Older clients explicitly select a member. Keep their per-member attempt counter.
+    member = None
+    roles = []
+    if payload.member_id is not None or candidate_id is not None:
+        try:
+            member, roles = eligible_member(db, device, payload.member_id or candidate_id)
+        except HTTPException as exc:
+            if exc.status_code not in {401, 403}:
+                raise
+    valid = member is not None and verify_staff_pin(db, member, pin)
+    if not valid or candidate_id != member.id:
         device.failed_pin_attempts += 1
         if device.failed_pin_attempts >= 5:
             device.pin_locked_until = utcnow() + timedelta(minutes=10)
@@ -264,6 +276,7 @@ def login(payload: PinLogin, request: Request, response: Response, idempotency_k
         save_attempt(db, scope, key, device.business_id, signature, {"failed": True})
         db.commit()
         raise HTTPException(401, "PIN incorrecto")
+    member.pin_lookup = lookup
     session = secrets.token_urlsafe(40)
     device.staff_session_hash = digest(session)
     device.staff_session_expires_at = utcnow() + timedelta(hours=8)
@@ -272,8 +285,8 @@ def login(payload: PinLogin, request: Request, response: Response, idempotency_k
     device.failed_pin_attempts = 0
     device.pin_locked_until = None
     device.last_used_at = utcnow()
-    save_attempt(db, scope, key, device.business_id, signature, {"session": session})
-    audit(db, AuthContext(member.auth_user_id or f"staff:{member.id}", roles[0], device.business_id, device.branch_id),
+    save_attempt(db, scope, key, device.business_id, signature, {"session": session, "member_id": member.id})
+    audit(db, AuthContext(member.auth_user_id or f"staff:{member.id}", roles[0] if roles else "staff", device.business_id, device.branch_id),
           "settings.device.pin_login", "paired_device", device.id, device.business_id, {"staff_member_id": member.id},
           branch_id=device.branch_id, actor_display_name=f"{member.first_name} {member.last_name}".strip())
     db.commit()

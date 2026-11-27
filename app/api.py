@@ -32,6 +32,7 @@ from .credential_operations import issuance_fingerprint, issuance_record, operat
 
 from .auth import (
     AuthContext,
+    order_access_filters,
     IntegrationAuthContext,
     ensure_branch_scope,
     ensure_business_scope,
@@ -45,6 +46,8 @@ from .auth import (
 )
 from .cash_service import (
     REFUND_METHODS,
+    checkout_register,
+    payment_register_scope,
     assert_cash_period,
     actor_display_name,
     actor_name_by_id,
@@ -151,6 +154,7 @@ from .schemas import (
     ModifierGroupUpdate,
     ModifierUpdate,
     OrderCommand,
+    TableCheckoutStart,
     OrderCancel,
     OrderCreate,
     OrderItemBatch,
@@ -246,6 +250,8 @@ api.include_router(agent_router)
 api.include_router(device_router)
 api.include_router(pos_printing_router)
 from .password_resets import router as password_reset_router, reset_capabilities
+from .staff_email import router as staff_email_router
+api.include_router(staff_email_router)
 api.include_router(password_reset_router)
 
 
@@ -284,6 +290,8 @@ def scoped_catalog_entity(db: Session, user: AuthContext, model, entity_id: int)
         statement = statement.where(model.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(model.branch_id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(model.branch_id.in_(user.branch_ids))
     return db.scalar(statement)
 
 
@@ -301,6 +309,8 @@ def scoped_area_for_user(
         statement = statement.where(DiningArea.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(DiningArea.branch_id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(DiningArea.branch_id.in_(user.branch_ids))
     if for_update:
         return next(iter(lock_rows(db, statement, DiningArea)), None)
     return db.scalar(statement)
@@ -320,6 +330,8 @@ def scoped_table_for_user(
         statement = statement.where(RestaurantTable.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(RestaurantTable.branch_id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(RestaurantTable.branch_id.in_(user.branch_ids))
     if for_update:
         return next(iter(lock_rows(db, statement, RestaurantTable)), None)
     return db.scalar(statement)
@@ -331,6 +343,7 @@ def scoped_order_for_user(
     order_id: int,
     *,
     for_update: bool = False,
+    kitchen: bool = False,
 ) -> Order:
     statement = (
         select(Order)
@@ -341,6 +354,10 @@ def scoped_order_for_user(
         statement = statement.where(Order.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(Order.branch_id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(Order.branch_id.in_(user.branch_ids))
+    if not kitchen:
+        statement = statement.where(*order_access_filters(user))
     if for_update:
         if db.get_bind().dialect.name == "sqlite":
             # SQLite ignores FOR UPDATE: acquire its write lock before reading a version.
@@ -439,12 +456,14 @@ def scoped_payment_evidence_for_user(
     statement = (
         select(PaymentEvidence)
         .join(Order, Order.id == PaymentEvidence.order_id)
-        .where(PaymentEvidence.id == evidence_id)
+        .where(PaymentEvidence.id == evidence_id, *order_access_filters(user))
     )
     if not user.is_superadmin:
         statement = statement.where(Order.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(Order.branch_id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(Order.branch_id.in_(user.branch_ids))
     if for_update:
         statement = statement.with_for_update()
     evidence = db.scalar(statement)
@@ -463,6 +482,8 @@ def scoped_branch_for_user(db: Session, user: AuthContext, branch_id: int) -> Br
         statement = statement.where(Branch.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(Branch.id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(Branch.id.in_(user.branch_ids))
     branch = db.scalar(statement)
     if not branch:
         raise CodedHTTPException(404, "Branch not found", "BRANCH_NOT_FOUND")
@@ -638,6 +659,16 @@ def serialize_branch(branch: Branch) -> dict:
         "agent_context_notes": branch.agent_context_notes,
         "active": branch.active,
     }
+
+
+def staff_branch_view(data: dict, user: AuthContext) -> dict:
+    if user.has_role("superadmin", "owner", "manager"):
+        return data
+    data.pop("agent_context_notes", None)
+    if not user.has_role("cashier", "waiter", "branch_manager"):
+        for field in ("yape_number", "plin_number", "payment_recipient_name"):
+            data.pop(field, None)
+    return data
 
 
 def branch_for_user(db: Session, user: AuthContext, branch_id: int) -> Branch:
@@ -1174,6 +1205,18 @@ def serialize_ticket(
 ORDER_REVIEW_EVIDENCE_STATUSES = {"evidence_received", "under_review"}
 
 
+def serialize_pos_order(order: Order) -> dict:
+    return {**serialize_order(order), "checkout_register_id": order.checkout_register_id}
+
+
+def kitchen_action_response(user: AuthContext, result: dict) -> dict:
+    if user.has_role("owner", "manager", "superadmin"):
+        return result
+    order = result["order"]
+    fields = ("id", "folio", "channel", "status", "table_id", "version")
+    return {**result, "order": {field: order.get(field) for field in fields}}
+
+
 def serialize_order_summary(
     order: Order, *, requires_review: bool, paid_amount: Decimal = Decimal("0"), refunded_amount: Decimal = Decimal("0")
 ) -> dict:
@@ -1196,6 +1239,7 @@ def serialize_order_summary(
         "paid_amount": float(money(paid_amount)),
         "financial_summary": financial_summary(order, paid_amount, refunded_amount),
         "item_count": len(active_order_items(order)),
+        "checkout_register_id": order.checkout_register_id,
         "version": order.version,
         "recent_modification": getattr(order, "_recent_modification", None),
         "recent_agent_addition": getattr(order, "_recent_agent_addition", None),
@@ -1233,6 +1277,9 @@ def me(user: AuthContext = Depends(get_current_user)):
         "user_id": user.user_id,
         "email": user.email,
         "role": user.role,
+        "roles": list(user.roles or (() if user.role == "staff" else (user.role,))),
+        "branch_ids": user.branch_ids,
+        "cash_register_ids": user.cash_register_ids,
         "business_id": user.business_id,
         "branch_id": user.branch_id,
     }
@@ -1491,6 +1538,13 @@ def accept_invitation(
     db: Session = Depends(get_db),
 ):
     token_hash = hashlib.sha256(payload.token.encode()).hexdigest()
+    from .settings_service import lock_staff_business, staff_roles
+    from .models import StaffEmailConfirmation
+
+    business_id = db.scalar(select(Invitation.business_id).where(Invitation.token_hash == token_hash))
+    if business_id is None:
+        raise HTTPException(status_code=404, detail="Invitation is invalid or already used")
+    lock_staff_business(db, business_id)
     invitation = db.scalar(
         select(Invitation).where(
             Invitation.token_hash == token_hash,
@@ -1506,8 +1560,22 @@ def accept_invitation(
         invitation.status = "expired"
         db.commit()
         raise HTTPException(status_code=410, detail="Invitation has expired")
-    if user.email and user.email.lower() != invitation.email:
+    if not user.email or user.email.lower() != invitation.email:
         raise HTTPException(status_code=403, detail="Invitation belongs to another email address")
+    staff_member = db.scalar(
+        select(StaffMember).where(
+            StaffMember.business_id == invitation.business_id,
+            StaffMember.email == invitation.email,
+        )
+    )
+    if staff_member:
+        if (not staff_member.active or staff_member.archived_at or not staff_member.email_access
+                or staff_member.auth_user_id not in (None, user.user_id)
+                or db.get(StaffEmailConfirmation, staff_member.id)):
+            raise HTTPException(409, "Esta invitación ya no está vigente.")
+        roles = staff_roles(db, staff_member.id)
+        invitation.role = roles[0] if roles else "staff"
+        invitation.branch_id = None
     membership = db.scalar(
         select(Membership).where(
             Membership.auth_user_id == user.user_id,
@@ -1529,16 +1597,8 @@ def accept_invitation(
     else:
         membership.role = invitation.role
         membership.active = True
-    staff_member = db.scalar(
-        select(StaffMember).where(
-            StaffMember.business_id == invitation.business_id,
-            StaffMember.email == invitation.email,
-        )
-    )
     if staff_member:
         staff_member.auth_user_id = user.user_id
-        staff_member.active = True
-        staff_member.archived_at = None
         staff_member.version += 1
     invitation.status = "accepted"
     invitation.accepted_at = utcnow()
@@ -1567,6 +1627,8 @@ def restaurant_context(
         branch_statement = branch_statement.where(Branch.active.is_(True), Branch.archived_at.is_(None))
     if not user.is_superadmin and user.branch_id is not None:
         branch_statement = branch_statement.where(Branch.id == user.branch_id)
+    elif user.branch_ids is not None:
+        branch_statement = branch_statement.where(Branch.id.in_(user.branch_ids))
     elif not user.is_superadmin:
         staff_member = db.scalar(
             select(StaffMember).where(
@@ -1587,9 +1649,11 @@ def restaurant_context(
     branches = list(db.scalars(branch_statement.order_by(Branch.name)))
     return {
         "business": serialize_business(db, business),
-        "branches": [serialize_branch(item) for item in branches],
+        "branches": [staff_branch_view(serialize_branch(item), user) for item in branches],
         "role": user.role,
         "roles": sorted(effective_roles(db, user, resolved)),
+        "branch_ids": user.branch_ids,
+        "cash_register_ids": user.cash_register_ids,
     }
 
 
@@ -1603,6 +1667,8 @@ def list_branches(
     statement = select(Branch).where(Branch.business_id == resolved)
     if not user.is_superadmin and user.branch_id is not None:
         statement = statement.where(Branch.id == user.branch_id)
+    elif user.branch_ids is not None:
+        statement = statement.where(Branch.id.in_(user.branch_ids))
     elif not user.is_superadmin:
         staff_member = db.scalar(
             select(StaffMember).where(
@@ -1620,7 +1686,7 @@ def list_branches(
                 )
             )
             statement = statement.where(Branch.id.in_(allowed_branch_ids or [-1]))
-    return [serialize_branch(item) for item in db.scalars(statement.order_by(Branch.name))]
+    return [staff_branch_view(serialize_branch(item), user) for item in db.scalars(statement.order_by(Branch.name))]
 
 
 @api.post("/branches", status_code=201, tags=["branches"])
@@ -1654,10 +1720,12 @@ def create_branch_endpoint(
 def update_branch_endpoint(
     branch_id: int,
     payload: BranchUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
+    if {"active", "agent_context_notes"}.intersection(payload.model_fields_set) and not user.has_role("superadmin", "owner", "manager"):
+        raise HTTPException(403, "Este cambio requiere un administrador.")
     values = payload.model_dump(exclude_unset=True)
     for key, value in values.items():
         setattr(branch, key, value)
@@ -2259,7 +2327,7 @@ def revoke_integration_credential(
 async def upload_branch_yape_qr(
     branch_id: int,
     file: UploadFile = File(...),
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch = writable_agent(db, user, branch_id)
@@ -2293,7 +2361,7 @@ async def upload_branch_yape_qr(
 async def upload_branch_menu_card(
     branch_id: int,
     file: UploadFile = File(...),
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch = writable_agent(db, user, branch_id)
@@ -2327,7 +2395,7 @@ async def upload_branch_menu_card(
 @api.get("/branches/{branch_id}/menu-card", tags=["branches"])
 async def get_branch_menu_card(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter", "kitchen", "menu_manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
@@ -2343,18 +2411,20 @@ async def get_branch_menu_card(
 @api.get("/catalog", tags=["catalog"])
 def get_catalog(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter", "kitchen", "menu_manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
-    return serialize_catalog(db, branch)
+    catalog = serialize_catalog(db, branch)
+    staff_branch_view(catalog["branch"], user)
+    return catalog
 
 
 @api.get("/catalog/promotions", tags=["catalog"])
 def list_promotions(
     branch_id: int,
     include_archived: bool = False,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
@@ -2372,7 +2442,7 @@ def list_promotions(
 @api.post("/catalog/promotions", status_code=201, tags=["catalog"])
 def create_promotion(
     payload: PromotionCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -2403,7 +2473,7 @@ def create_promotion(
 def update_promotion(
     promotion_id: int,
     payload: PromotionUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     promotion = db.scalar(
@@ -2466,7 +2536,7 @@ def update_promotion(
 @api.post("/catalog/promotions/{promotion_id}/archive", tags=["catalog"])
 def archive_promotion(
     promotion_id: int,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     promotion = db.scalar(
@@ -2489,7 +2559,7 @@ def archive_promotion(
 @api.post("/catalog/promotions/{promotion_id}/restore", tags=["catalog"])
 def restore_promotion(
     promotion_id: int,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     promotion = db.scalar(
@@ -2512,7 +2582,7 @@ def restore_promotion(
 @api.post("/catalog/categories", status_code=201, tags=["catalog"])
 def create_category(
     payload: CategoryCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -2547,7 +2617,7 @@ def create_category(
 @api.put("/catalog/categories/order", tags=["catalog"])
 def update_category_order(
     payload: CategoryOrderUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -2586,7 +2656,7 @@ def update_category_order(
 async def update_category(
     category_id: int,
     payload: CategoryUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     category = scoped_catalog_entity(db, user, Category, category_id)
@@ -2659,7 +2729,7 @@ async def update_category(
 @api.post("/catalog/products", status_code=201, tags=["catalog"])
 def create_product(
     payload: ProductCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -2678,7 +2748,7 @@ def create_product(
 @api.put("/catalog/products/order", tags=["catalog"])
 def update_product_order(
     payload: ProductOrderUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -2715,7 +2785,7 @@ def update_product_order(
 def update_product(
     product_id: int,
     payload: ProductUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     product = scoped_catalog_entity(db, user, Product, product_id)
@@ -2751,7 +2821,7 @@ def update_product(
 async def upload_product_image(
     product_id: int,
     file: UploadFile = File(...),
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     product = scoped_catalog_entity(db, user, Product, product_id)
@@ -2782,7 +2852,7 @@ async def upload_product_image(
 @api.delete("/catalog/products/{product_id}/image", status_code=204, tags=["catalog"])
 async def delete_product_image(
     product_id: int,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     product = scoped_catalog_entity(db, user, Product, product_id)
@@ -2805,7 +2875,7 @@ async def delete_product_image(
 def create_product_variant(
     product_id: int,
     payload: ProductVariantCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     product = db.get(Product, product_id)
@@ -2838,7 +2908,7 @@ def create_product_variant(
 def update_product_variant(
     variant_id: int,
     payload: ProductVariantUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     variant = db.get(ProductVariant, variant_id)
@@ -2876,7 +2946,7 @@ def update_product_variant(
 @api.delete("/catalog/variants/{variant_id}", status_code=204, tags=["catalog"])
 def archive_product_variant(
     variant_id: int,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     variant = db.get(ProductVariant, variant_id)
@@ -2999,7 +3069,7 @@ def _validate_modifier_group_configuration(
 @api.put("/catalog/modifier-groups/order", tags=["catalog"])
 def update_modifier_group_order(
     payload: ModifierGroupOrderUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -3034,7 +3104,7 @@ def update_modifier_group_order(
 @api.post("/catalog/modifier-groups", status_code=201, tags=["catalog"])
 def create_modifier_group(
     payload: ModifierGroupCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -3085,7 +3155,7 @@ def create_modifier_group(
 def update_modifier_group(
     group_id: int,
     payload: ModifierGroupUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     group = db.get(ModifierGroup, group_id)
@@ -3146,7 +3216,7 @@ def update_modifier_group(
 @api.delete("/catalog/modifier-groups/{group_id}", status_code=204, tags=["catalog"])
 def delete_modifier_group(
     group_id: int,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     group = db.get(ModifierGroup, group_id)
@@ -3196,7 +3266,7 @@ def delete_modifier_group(
 def create_modifier(
     group_id: int,
     payload: ModifierCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     group = db.get(ModifierGroup, group_id)
@@ -3229,7 +3299,7 @@ def create_modifier(
 def update_modifier(
     modifier_id: int,
     payload: ModifierUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     modifier = db.get(Modifier, modifier_id)
@@ -3264,7 +3334,7 @@ def update_modifier(
 @api.delete("/catalog/modifiers/{modifier_id}", status_code=204, tags=["catalog"])
 def archive_modifier(
     modifier_id: int,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     modifier = db.get(Modifier, modifier_id)
@@ -3282,7 +3352,7 @@ def archive_modifier(
 def replace_product_modifier_groups(
     product_id: int,
     payload: ProductModifierGroupsReplace,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     product = db.get(Product, product_id)
@@ -3324,7 +3394,7 @@ async def update_product_availability(
     product_id: int,
     payload: ProductAvailabilityUpdate,
     user: AuthContext = Depends(
-        require_roles("superadmin", "owner", "manager", "cashier", "kitchen")
+        require_roles("superadmin", "owner", "manager", "menu_manager", "cashier", "waiter", "kitchen")
     ),
     db: Session = Depends(get_db),
 ):
@@ -3363,7 +3433,7 @@ async def update_product_availability(
 async def update_variant_availability(
     variant_id: int,
     payload: ProductAvailabilityUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "kitchen")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager", "cashier", "waiter", "kitchen")),
     db: Session = Depends(get_db),
 ):
     variant = db.get(ProductVariant, variant_id)
@@ -3390,7 +3460,7 @@ async def update_variant_availability(
 async def update_modifier_availability(
     modifier_id: int,
     payload: ProductAvailabilityUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "kitchen")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager", "cashier", "waiter", "kitchen")),
     db: Session = Depends(get_db),
 ):
     modifier = db.get(Modifier, modifier_id)
@@ -3415,7 +3485,7 @@ async def import_catalog_csv(
     branch_id: int,
     file: UploadFile = File(...),
     dry_run: bool = Query(default=True),
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
@@ -3600,7 +3670,7 @@ async def import_catalog_csv(
 @api.get("/catalog/ingredients", tags=["catalog"])
 def list_catalog_ingredients(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
@@ -3623,7 +3693,7 @@ def list_catalog_ingredients(
 @api.post("/catalog/ingredients", status_code=201, tags=["catalog"])
 def create_catalog_ingredient(
     payload: IngredientCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -3662,7 +3732,7 @@ def create_catalog_ingredient(
 def update_catalog_ingredient(
     ingredient_id: int,
     payload: IngredientUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     ingredient = db.get(InventoryItem, ingredient_id)
@@ -3696,7 +3766,7 @@ def update_catalog_ingredient(
 @api.get("/inventory", tags=["inventory"])
 def list_inventory(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
@@ -3768,7 +3838,7 @@ async def adjust_inventory(
 def replace_recipe(
     product_id: int,
     payload: RecipeReplace,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     product = db.get(Product, product_id)
@@ -3792,7 +3862,7 @@ def replace_recipe(
 def replace_combo(
     product_id: int,
     payload: ComboReplace,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
     product = db.get(Product, product_id)
@@ -3847,7 +3917,7 @@ def replace_combo(
 @api.get("/areas", tags=["tables"])
 def list_areas(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
@@ -3865,7 +3935,7 @@ def list_areas(
 @api.post("/areas", status_code=201, tags=["tables"])
 async def create_area(
     payload: AreaCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -3901,7 +3971,7 @@ async def create_area(
 async def update_area(
     area_id: int,
     payload: AreaUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     area = scoped_area_for_user(db, user, area_id, for_update=True)
@@ -3988,7 +4058,7 @@ async def delete_area(
     area_id: int,
     payload: AreaArchiveRequest,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     key = (idempotency_key or "").strip()
@@ -4039,7 +4109,7 @@ async def delete_area(
 @api.get("/tables", tags=["tables"])
 def list_tables(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
@@ -4072,7 +4142,7 @@ def list_tables(
 @api.post("/tables", status_code=201, tags=["tables"])
 def create_table(
     payload: TableCreate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
@@ -4123,7 +4193,7 @@ def create_table(
 async def update_table(
     table_id: int,
     payload: TableUpdate,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
     preview = scoped_table_for_user(db, user, table_id)
@@ -4141,7 +4211,7 @@ async def update_table(
         "shape",
     }
     configuration_changes = configuration_fields.intersection(values)
-    if configuration_changes and user.role not in {"superadmin", "owner", "manager"}:
+    if configuration_changes and not user.has_role("superadmin", "owner", "manager", "branch_manager"):
         raise HTTPException(status_code=403, detail="Management role required for table configuration")
     if configuration_changes and payload.expected_version is None:
         raise HTTPException(status_code=422, detail="expected_version is required for table configuration")
@@ -4207,7 +4277,7 @@ async def delete_table(
     table_id: int,
     payload: ArchiveRequest,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "branch_manager")),
     db: Session = Depends(get_db),
 ):
     key = (idempotency_key or "").strip()
@@ -4245,13 +4315,13 @@ def list_orders(
     channel: str | None = None,
     search: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
     statement = (
         select(Order)
-        .where(Order.branch_id == branch_id)
+        .where(Order.branch_id == branch_id, *order_access_filters(user))
         .options(selectinload(Order.items))
         .order_by(Order.created_at.desc())
         .limit(limit)
@@ -4272,7 +4342,7 @@ def list_orders(
         )
     orders = list(db.scalars(statement))
     attach_recent_agent_order_changes(db, orders)
-    return [serialize_order(item) for item in orders]
+    return [serialize_pos_order(item) for item in orders]
 
 
 @api.get("/orders/workspace", tags=["orders"])
@@ -4284,7 +4354,7 @@ def orders_workspace(
     search: str | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
     branch = scoped_branch_for_user(db, user, branch_id)
@@ -4295,6 +4365,7 @@ def orders_workspace(
     scope_conditions = [
         Order.business_id == branch.business_id,
         Order.branch_id == branch_id,
+        *order_access_filters(user),
     ]
     if period == "day":
         scope_conditions.extend([
@@ -4407,6 +4478,8 @@ async def create_order_endpoint(
     db: Session = Depends(get_db),
 ):
     branch = scoped_branch_for_user(db, user, payload.branch_id)
+    if user.has_role("waiter") and not user.has_role("owner", "superadmin", "manager", "cashier") and payload.channel != "dine_in":
+        raise HTTPException(403, "Solo puedes crear pedidos de mesa.")
     scope = f"pos-order:{payload.branch_id}"
     existing = get_idempotent_response(db, scope, idempotency_key, branch.business_id)
     if existing:
@@ -4414,10 +4487,10 @@ async def create_order_endpoint(
     payload = payload.model_copy(update={"source": "pos"})
     order = create_order(db, user, payload)
     db.flush()
-    response = serialize_order(order)
+    response = serialize_pos_order(order)
     save_idempotent_response(db, scope, idempotency_key, order.business_id, response)
     db.commit()
-    response = serialize_order(load_order(db, order.id))
+    response = serialize_pos_order(load_order(db, order.id))
     await hub.broadcast(order.branch_id, "order.created", response)
     return response
 
@@ -4425,19 +4498,18 @@ async def create_order_endpoint(
 @api.get("/orders/{order_id}", tags=["orders"])
 def get_order_endpoint(
     order_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
-    order = load_order(db, order_id)
-    ensure_branch_scope(user, order.business_id, order.branch_id)
+    order = scoped_order_for_user(db, user, order_id)
     attach_recent_agent_order_changes(db, [order])
-    return serialize_order(order)
+    return serialize_pos_order(order)
 
 
 @api.get("/orders/{order_id}/detail", tags=["orders"])
 def get_order_detail(
     order_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
     order = scoped_order_for_user(db, user, order_id)
@@ -4518,7 +4590,7 @@ def get_order_detail(
     cancellation_reason = (cancellation_reason.strip() or None) if isinstance(cancellation_reason, str) else None
     refunds = order_refunds(db, order)
     return {
-        "order": serialize_order(order),
+        "order": serialize_pos_order(order),
         "table_context": table_context,
         "cancellation_reason": cancellation_reason,
         "payments": [
@@ -4548,6 +4620,8 @@ async def patch_order_endpoint(
 ):
     order = scoped_order_for_user(db, user, order_id, for_update=True)
     values = payload.model_dump(exclude_unset=True, exclude={"expected_version", "expected_total"})
+    if "channel" in values and not user.has_role("superadmin", "owner", "manager", "cashier"):
+        raise HTTPException(403, "Solo puedes editar pedidos de mesa.")
     protected_edit = payload.expected_total is not None or "channel" in values
     if protected_edit:
         if not idempotency_key or payload.expected_version is None or payload.expected_total is None:
@@ -4560,7 +4634,7 @@ async def patch_order_endpoint(
         order.version += 1
         audit(db, user, "order.updated", "order", order.id, order.business_id, changes, branch_id=order.branch_id)
         db.flush()
-        result = serialize_order(order)
+        result = serialize_pos_order(order)
         save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
         db.commit()
         await hub.broadcast(order.branch_id, "order.updated", result)
@@ -4589,7 +4663,7 @@ async def patch_order_endpoint(
     order.version += 1
     audit(db, user, "order.updated", "order", order.id, order.business_id, audit_values)
     db.commit()
-    result = serialize_order(load_order(db, order.id))
+    result = serialize_pos_order(load_order(db, order.id))
     for table in changed_tables:
         await hub.broadcast(table.branch_id, "table.updated", serialize_table(table))
     await hub.broadcast(order.branch_id, "order.updated", result)
@@ -4603,12 +4677,11 @@ async def add_order_item_endpoint(
     user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
-    order = load_order(db, order_id, for_update=True)
-    ensure_branch_scope(user, order.business_id, order.branch_id)
+    order = scoped_order_for_user(db, user, order_id, for_update=True)
     assert_version(order.version, payload.expected_version)
     add_order_item(db, user, order, payload.item)
     db.commit()
-    result = serialize_order(load_order(db, order.id))
+    result = serialize_pos_order(load_order(db, order.id))
     await hub.broadcast(order.branch_id, "order.updated", result)
     return result
 
@@ -4634,7 +4707,7 @@ async def add_order_item_batch_endpoint(
     new_items, tickets = append_order_item_batch(db, user, order, payload.items)
     db.flush()
     result = {
-        "order": serialize_order(order),
+        "order": serialize_pos_order(order),
         "tickets": [serialize_ticket(ticket, order=order) for ticket in tickets],
         "appended_item_ids": [item.id for item in new_items],
     }
@@ -4642,7 +4715,7 @@ async def add_order_item_batch_endpoint(
     db.commit()
     result = {
         **result,
-        "order": serialize_order(scoped_order_for_user(db, user, order.id)),
+        "order": serialize_pos_order(scoped_order_for_user(db, user, order.id)),
     }
     await hub.broadcast(order.branch_id, "order.updated", result["order"])
     if tickets:
@@ -4677,7 +4750,7 @@ async def revise_order_items_endpoint(
     )
     db.flush()
     result = {
-        "order": serialize_order(order),
+        "order": serialize_pos_order(order),
         "tickets": [serialize_ticket(ticket, order=order) for ticket in tickets],
         "replacement_item_ids": [item.id for item in replacements],
         "cancelled_item_ids": [item.id for item in cancellations],
@@ -4688,7 +4761,7 @@ async def revise_order_items_endpoint(
     db.commit()
     result = {
         **result,
-        "order": serialize_order(scoped_order_for_user(db, user, order.id)),
+        "order": serialize_pos_order(scoped_order_for_user(db, user, order.id)),
     }
     await hub.broadcast(order.branch_id, "order.updated", result["order"])
     if result["updated_ticket_ids"]:
@@ -4723,7 +4796,7 @@ async def remove_order_item_endpoint(
     order.version += 1
     audit(db, user, "order.item_removed", "order", order.id, order.business_id, {"item_id": item_id})
     db.commit()
-    result = serialize_order(load_order(db, order.id))
+    result = serialize_pos_order(load_order(db, order.id))
     await hub.broadcast(order.branch_id, "order.updated", result)
     return result
 
@@ -4743,10 +4816,10 @@ async def confirm_order_endpoint(
     ensure_no_open_payment_evidence(db, order, "confirming the order")
     confirm_order(db, user, order)
     db.flush()
-    result = serialize_order(order)
+    result = serialize_pos_order(order)
     save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
     db.commit()
-    result = serialize_order(load_order(db, order.id))
+    result = serialize_pos_order(load_order(db, order.id))
     await hub.broadcast(order.branch_id, "order.updated", result)
     return result
 
@@ -4774,14 +4847,14 @@ async def confirm_and_send_order_endpoint(
     tickets = send_order_to_kitchen(db, user, order)
     db.flush()
     result = {
-        "order": serialize_order(order),
+        "order": serialize_pos_order(order),
         "tickets": [serialize_ticket(ticket, order=order) for ticket in tickets],
     }
     save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
     db.commit()
     result = {
         **result,
-        "order": serialize_order(scoped_order_for_user(db, user, order.id)),
+        "order": serialize_pos_order(scoped_order_for_user(db, user, order.id)),
     }
     await hub.broadcast(order.branch_id, "order.updated", result["order"])
     await hub.broadcast(order.branch_id, "kitchen.ticket_created", result)
@@ -4802,7 +4875,7 @@ async def send_to_kitchen_endpoint(
         return existing
     tickets = send_order_to_kitchen(db, user, order)
     db.flush()
-    result = {"order": serialize_order(order), "tickets": [serialize_ticket(ticket, order=order) for ticket in tickets]}
+    result = {"order": serialize_pos_order(order), "tickets": [serialize_ticket(ticket, order=order) for ticket in tickets]}
     save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
     db.commit()
     await hub.broadcast(order.branch_id, "kitchen.ticket_created", result)
@@ -4816,8 +4889,7 @@ async def transition_order_endpoint(
     user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter", "dispatcher")),
     db: Session = Depends(get_db),
 ):
-    order = load_order(db, order_id, for_update=True)
-    ensure_branch_scope(user, order.business_id, order.branch_id)
+    order = scoped_order_for_user(db, user, order_id, for_update=True)
     assert_version(order.version, payload.expected_version)
     previous_status = order.status
     transition_order(db, user, order, payload.status, reason=payload.reason,
@@ -4832,7 +4904,7 @@ async def transition_order_endpoint(
             {"status": order.status},
         )
     db.commit()
-    result = serialize_order(load_order(db, order.id))
+    result = serialize_pos_order(load_order(db, order.id))
     await hub.broadcast(order.branch_id, "order.updated", result)
     return result
 
@@ -4849,7 +4921,7 @@ def preview_order_cancellation(
     ))
     refunds = order_refunds(db, order)
     summary = financial_summary(order, collected, sum((cash_money(item["amount"]) for item in refunds), Decimal("0")))
-    can_refund = user.role in {"superadmin", "owner", "manager", "cashier"}
+    can_refund = user.has_role("superadmin", "owner", "manager", "cashier")
     allowed = "cancelled" in ORDER_TRANSITIONS.get(order.status, set())
     reason = None if allowed else "Este pedido ya no admite cancelación."
     evidence = db.scalar(select(PaymentEvidence.id).where(
@@ -4864,6 +4936,7 @@ def preview_order_cancellation(
         CashSession.register_id == CashRegister.id, CashSession.status == "open",
     )).where(
         CashRegister.business_id == order.business_id, CashRegister.branch_id == order.branch_id,
+        CashRegister.id.in_(user.cash_register_ids) if user.cash_register_ids is not None else True,
         CashRegister.active.is_(True), CashRegister.archived_at.is_(None),
     ).order_by(CashRegister.id)).all() if can_refund else []
     return {"order_id": order.id, "branch_id": order.branch_id, "order_version": order.version,
@@ -4902,12 +4975,13 @@ async def cancel_order_and_refund(
         raise CodedHTTPException(422, "Refunds must equal the net amount actually collected", "ORDER_REFUND_AMOUNT_MISMATCH")
     session, register = None, None
     if refundable > 0:
-        if user.role not in {"superadmin", "owner", "manager", "cashier"}:
+        if not user.has_role("superadmin", "owner", "manager", "cashier"):
             raise CodedHTTPException(403, "This role cannot record refunds", "ORDER_REFUND_FORBIDDEN")
         if not payload.refund_confirmed:
             raise CodedHTTPException(422, "Confirm that the refund was actually made", "ORDER_REFUND_CONFIRMATION_REQUIRED")
         if payload.register_id is None or payload.expected_cash_version is None or "expected_session_id" not in payload.model_fields_set:
             raise CodedHTTPException(422, "Select an active register and its confirmed cash period", "ORDER_REFUND_CASH_PERIOD_REQUIRED")
+        scoped_cash_register(db, user, payload.register_id)
         register = lock_cash_register(db, business_id=order.business_id, branch_id=order.branch_id, register_id=payload.register_id)
         session = db.scalar(select(CashSession).where(
             CashSession.register_id == register.id, CashSession.status == "open",
@@ -4942,7 +5016,7 @@ async def cancel_order_and_refund(
     create_integration_event(db, order, "order.cancelled", {"status": order.status})
     db.flush()
     refunds = order_refunds(db, order)
-    result = {"order": serialize_order(order), "refunds": refunds,
+    result = {"order": serialize_pos_order(order), "refunds": refunds,
         "financial_summary": financial_summary(order, collected, prior_refunded + refund_total),
         "cash_period": {"register_id": register.id, "session_id": session.id, "version": session.version} if session else None}
     save_cash_request(db, scope, idempotency_key, order.business_id, digest, result)
@@ -4960,6 +5034,8 @@ async def create_payment_endpoint(
     db: Session = Depends(get_db),
 ):
     order = scoped_order_for_user(db, user, order_id, for_update=True)
+    if user.cash_register_ids is not None or order.checkout_register_id is not None:
+        payment_register_scope(db, user, order, payload.cash_session_id, payload.register_id)
     if payload.payment_request_id:
         from .agent_checkout_api import replay, finish
         from .agent_delivery_payments import settle_delivery_payment
@@ -4971,7 +5047,7 @@ async def create_payment_endpoint(
         payment = settle_delivery_payment(db, user, order, payload)
         result = {"payment": {"id": payment.id, "order_id": payment.order_id,
             "cash_session_id": payment.cash_session_id, "method": payment.method,
-            "amount": float(payment.amount), "status": payment.status}, "order": serialize_order(order)}
+            "amount": float(payment.amount), "status": payment.status}, "order": serialize_pos_order(order)}
         return await finish(db, order, scope, idempotency_key, digest, result)
     scope = f"order-payment:{order_id}"
     existing = get_idempotent_response(db, scope, idempotency_key, order.business_id)
@@ -4990,7 +5066,7 @@ async def create_payment_endpoint(
             "amount": float(payment.amount),
             "status": payment.status,
         },
-        "order": serialize_order(order),
+        "order": serialize_pos_order(order),
     }
     save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
     db.commit()
@@ -5001,7 +5077,7 @@ async def create_payment_endpoint(
 @api.post("/orders/{order_id}/table-checkout/start", tags=["tables"])
 async def start_table_checkout_endpoint(
     order_id: int,
-    payload: OrderCommand,
+    payload: TableCheckoutStart,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: AuthContext = Depends(
         require_roles("superadmin", "owner", "manager", "cashier", "waiter")
@@ -5011,17 +5087,19 @@ async def start_table_checkout_endpoint(
     if not idempotency_key:
         raise HTTPException(status_code=422, detail="Idempotency-Key is required")
     order = scoped_order_for_user(db, user, order_id, for_update=True)
+    register_id = getattr(payload, "register_id", None)
+    checkout_register(db, user, order, register_id)
     scope = f"table-checkout-start:{order.id}"
     existing = get_idempotent_response(db, scope, idempotency_key, order.business_id)
     if existing:
         return existing
     assert_version(order.version, payload.expected_version)
-    start_table_checkout(db, user, order)
+    start_table_checkout(db, user, order, register_id=register_id)
     db.flush()
-    result = {"order": serialize_order(order)}
+    result = {"order": serialize_pos_order(order)}
     save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
     db.commit()
-    result = {"order": serialize_order(scoped_order_for_user(db, user, order.id))}
+    result = {"order": serialize_pos_order(scoped_order_for_user(db, user, order.id))}
     await hub.broadcast(order.branch_id, "order.updated", result["order"])
     return result
 
@@ -5039,6 +5117,8 @@ async def reopen_table_checkout_endpoint(
     if not idempotency_key:
         raise HTTPException(status_code=422, detail="Idempotency-Key is required")
     order = scoped_order_for_user(db, user, order_id, for_update=True)
+    if order.checkout_register_id is not None:
+        checkout_register(db, user, order, order.checkout_register_id)
     scope = f"table-checkout-reopen:{order.id}"
     existing = get_idempotent_response(db, scope, idempotency_key, order.business_id)
     if existing:
@@ -5046,10 +5126,10 @@ async def reopen_table_checkout_endpoint(
     assert_version(order.version, payload.expected_version)
     reopen_table_checkout(db, user, order)
     db.flush()
-    result = {"order": serialize_order(order)}
+    result = {"order": serialize_pos_order(order)}
     save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
     db.commit()
-    result = {"order": serialize_order(scoped_order_for_user(db, user, order.id))}
+    result = {"order": serialize_pos_order(scoped_order_for_user(db, user, order.id))}
     await hub.broadcast(order.branch_id, "order.updated", result["order"])
     return result
 
@@ -5067,6 +5147,11 @@ async def pay_table_checkout_endpoint(
     if not idempotency_key:
         raise HTTPException(status_code=422, detail="Idempotency-Key is required")
     order = scoped_order_for_user(db, user, order_id, for_update=True)
+    if user.cash_register_ids is not None or order.checkout_register_id is not None:
+        for payment in payload.payments:
+            payment_register_scope(db, user, order, payment.cash_session_id, payment.register_id)
+        if not payload.payments:
+            checkout_register(db, user, order, order.checkout_register_id)
     scope = f"table-checkout-pay:{order.id}"
     existing = get_idempotent_response(db, scope, idempotency_key, order.business_id)
     if existing:
@@ -5076,13 +5161,13 @@ async def pay_table_checkout_endpoint(
     db.flush()
     table = db.get(RestaurantTable, order.table_id) if order.table_id else None
     result = {
-        "order": serialize_order(order),
+        "order": serialize_pos_order(order),
         "payments": [serialize_payment(payment) for payment in payments],
         "table": serialize_table(table) if table else None,
     }
     save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
     db.commit()
-    result["order"] = serialize_order(scoped_order_for_user(db, user, order.id))
+    result["order"] = serialize_pos_order(scoped_order_for_user(db, user, order.id))
     if payments:
         await hub.broadcast(order.branch_id, "payment.created", result)
     await hub.broadcast(order.branch_id, "order.updated", result["order"])
@@ -5095,16 +5180,25 @@ async def pay_table_checkout_endpoint(
 def split_order_preview(
     order_id: int,
     payload: SplitPreview,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
-    order = load_order(db, order_id)
-    ensure_branch_scope(user, order.business_id, order.branch_id)
+    order = scoped_order_for_user(db, user, order_id)
     paid = money(
         db.scalar(select(func.coalesce(func.sum(Payment.amount), 0)).where(Payment.order_id == order.id, Payment.status == "confirmed"))
     )
     remaining = max(money(order.total) - paid, Decimal("0"))
     return {"remaining": float(remaining), "parts": [float(value) for value in split_amounts(remaining, payload.parts)]}
+
+
+def kitchen_read_filters(user: AuthContext):
+    if user.has_role("kitchen"):
+        return []
+    filters = order_access_filters(user)
+    if not filters:
+        return []
+    visible_orders = select(Order.id).where(*filters).correlate(None)
+    return [KitchenTicket.order_id.in_(visible_orders)]
 
 
 @api.get("/kitchen/commands", tags=["kitchen"])
@@ -5114,13 +5208,14 @@ def list_kitchen_commands(
     local_date: date | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=12, ge=1, le=100),
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter", "kitchen")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
     base_filters = (
         KitchenTicket.business_id == branch.business_id,
         KitchenTicket.branch_id == branch.id,
+        *kitchen_read_filters(user),
     )
     status_filter = (
         KitchenTicket.status.in_(["queued", "preparing"])
@@ -5202,6 +5297,8 @@ def _kitchen_command_statement(user: AuthContext, command_id: int):
         statement = statement.where(KitchenTicket.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(KitchenTicket.branch_id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(KitchenTicket.branch_id.in_(user.branch_ids))
     return statement
 
 
@@ -5230,8 +5327,8 @@ async def complete_kitchen_command_endpoint(
     scope = f"kitchen-command-complete:{candidate.id}"
     existing = get_idempotent_response(db, scope, idempotency_key, candidate.business_id)
     if existing:
-        return existing
-    order = scoped_order_for_user(db, user, candidate.order_id, for_update=True)
+        return kitchen_action_response(user, existing)
+    order = scoped_order_for_user(db, user, candidate.order_id, for_update=True, kitchen=True)
     ticket = db.scalar(statement.with_for_update().execution_options(populate_existing=True))
     if not ticket:
         raise HTTPException(status_code=404, detail="Kitchen command not found")
@@ -5242,13 +5339,13 @@ async def complete_kitchen_command_endpoint(
     db.flush()
     result = {
         "command": serialize_scoped_command(db, ticket, order),
-        "order": serialize_order(order),
+        "order": serialize_pos_order(order),
     }
     save_idempotent_response(db, scope, idempotency_key, ticket.business_id, result)
     db.commit()
     await hub.broadcast(ticket.branch_id, "kitchen.ticket_updated", result)
     await hub.broadcast(ticket.branch_id, "order.updated", result["order"])
-    return result
+    return kitchen_action_response(user, result)
 
 
 @api.post("/kitchen/commands/{command_id}/reopen", tags=["kitchen"])
@@ -5270,8 +5367,8 @@ async def reopen_kitchen_command_endpoint(
     scope = f"kitchen-command-reopen:{candidate.id}"
     existing = get_idempotent_response(db, scope, idempotency_key, candidate.business_id)
     if existing:
-        return existing
-    order = scoped_order_for_user(db, user, candidate.order_id, for_update=True)
+        return kitchen_action_response(user, existing)
+    order = scoped_order_for_user(db, user, candidate.order_id, for_update=True, kitchen=True)
     ticket = db.scalar(statement.with_for_update().execution_options(populate_existing=True))
     if not ticket:
         raise HTTPException(status_code=404, detail="Kitchen command not found")
@@ -5279,13 +5376,13 @@ async def reopen_kitchen_command_endpoint(
     db.flush()
     result = {
         "command": serialize_scoped_command(db, ticket, order),
-        "order": serialize_order(order),
+        "order": serialize_pos_order(order),
     }
     save_idempotent_response(db, scope, idempotency_key, ticket.business_id, result)
     db.commit()
     await hub.broadcast(ticket.branch_id, "kitchen.ticket_updated", result)
     await hub.broadcast(ticket.branch_id, "order.updated", result["order"])
-    return result
+    return kitchen_action_response(user, result)
 
 
 @api.get("/kitchen/tickets", tags=["kitchen"])
@@ -5293,7 +5390,7 @@ def list_kitchen_tickets(
     branch_id: int,
     status: str | None = None,
     station: str | None = None,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter", "kitchen")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
@@ -5318,6 +5415,7 @@ def list_kitchen_tickets(
         .where(
             KitchenTicket.business_id == branch.business_id,
             KitchenTicket.branch_id == branch.id,
+            *kitchen_read_filters(user),
         )
         .order_by(KitchenTicket.fired_at.asc())
     )
@@ -5345,10 +5443,12 @@ async def transition_ticket(
         statement = statement.where(KitchenTicket.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(KitchenTicket.branch_id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(KitchenTicket.branch_id.in_(user.branch_ids))
     ticket = db.scalar(statement)
     if not ticket:
         raise HTTPException(status_code=404, detail="Kitchen ticket not found")
-    order = scoped_order_for_user(db, user, ticket.order_id, for_update=True)
+    order = scoped_order_for_user(db, user, ticket.order_id, for_update=True, kitchen=True)
     ticket = db.scalar(statement.with_for_update().execution_options(populate_existing=True))
     if not ticket:
         raise HTTPException(status_code=404, detail="Kitchen ticket not found")
@@ -5409,7 +5509,7 @@ def register_ticket_print(
     ),
     db: Session = Depends(get_db),
 ):
-    ticket = db.get(KitchenTicket, ticket_id)
+    ticket = db.scalar(select(KitchenTicket).where(KitchenTicket.id == ticket_id, *kitchen_read_filters(user)))
     if not ticket:
         raise HTTPException(status_code=404, detail="Kitchen ticket not found")
     branch_for_user(db, user, ticket.branch_id)
@@ -5421,15 +5521,17 @@ def register_ticket_print(
 @api.get("/cash/registers", tags=["cash"])
 def list_registers(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
     return [
-        serialize_cash_register(db, item)
+        (serialize_cash_register(db, item) if user.has_role("superadmin", "owner", "manager", "cashier")
+         else {"id": item.id, "branch_id": item.branch_id, "name": item.name, "active": item.active})
         for item in db.scalars(
             select(CashRegister).where(
                 CashRegister.branch_id == branch_id,
+                CashRegister.id.in_(user.cash_register_ids) if user.cash_register_ids is not None else True,
                 CashRegister.active.is_(True),
                 CashRegister.archived_at.is_(None),
             ).order_by(CashRegister.is_default.desc(), CashRegister.name, CashRegister.id)
@@ -5550,11 +5652,13 @@ def delete_register_settings(
 def list_cash_sessions(
     branch_id: int,
     status: str | None = None,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
     statement = select(CashSession).where(CashSession.branch_id == branch_id).order_by(CashSession.opened_at.desc())
+    if user.cash_register_ids is not None:
+        statement = statement.where(CashSession.register_id.in_(user.cash_register_ids))
     if status:
         statement = statement.where(CashSession.status == status)
     return [
@@ -5621,6 +5725,7 @@ def create_cash_movement(
     candidate = db.get(CashSession, session_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Open cash session not found")
+    scoped_cash_register(db, user, candidate.register_id)
     branch_for_user(db, user, candidate.branch_id)
     scope = f"cash-session-movement:{candidate.id}"
     if existing := get_idempotent_response(db, scope, idempotency_key, candidate.business_id):
@@ -5681,6 +5786,7 @@ def close_cash_session(
     candidate = db.get(CashSession, session_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Open cash session not found")
+    scoped_cash_register(db, user, candidate.register_id)
     branch_for_user(db, user, candidate.branch_id)
     register = lock_cash_register(
         db,
@@ -5854,7 +5960,7 @@ def list_cash_cuts(
     has_discrepancy: bool | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
@@ -5882,6 +5988,8 @@ def list_cash_cuts(
             CashSession.status == "closed",
         )
     )
+    if user.cash_register_ids is not None:
+        statement = statement.where(CashSession.register_id.in_(user.cash_register_ids))
     lima = ZoneInfo("America/Lima")
     if date_from:
         start = datetime.combine(date_from, time.min, tzinfo=lima).astimezone(timezone.utc)
@@ -5930,7 +6038,7 @@ def list_cash_cuts(
 @api.get("/cash/cuts/{cut_id}", tags=["cash"])
 def get_cash_cut(
     cut_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier")),
     db: Session = Depends(get_db),
 ):
     statement = (
@@ -5947,6 +6055,10 @@ def get_cash_cut(
         statement = statement.where(CashSession.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(CashSession.branch_id == user.branch_id)
+        elif user.branch_ids is not None:
+            statement = statement.where(CashSession.branch_id.in_(user.branch_ids))
+    if user.cash_register_ids is not None:
+        statement = statement.where(CashSession.register_id.in_(user.cash_register_ids))
     row = db.execute(statement).first()
     if not row:
         raise CodedHTTPException(404, "Cash cut not found", "CASH_CUT_NOT_FOUND")
@@ -5966,7 +6078,7 @@ def list_register_movements(
     date_to: date | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier")),
     db: Session = Depends(get_db),
 ):
     register = scoped_cash_register(db, user, register_id)
@@ -6202,7 +6314,7 @@ def reservation_availability(
     start_at: datetime,
     party_size: int = Query(ge=1, le=100),
     duration_minutes: int = Query(default=90, ge=15, le=480),
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
@@ -6216,7 +6328,7 @@ def list_reservations(
     start: datetime | None = None,
     end: datetime | None = None,
     status: str | None = None,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
@@ -6334,7 +6446,7 @@ async def update_reservation_endpoint(
 @api.get("/delivery/couriers", tags=["delivery"])
 def list_couriers(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "dispatcher", "cashier")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
@@ -6361,7 +6473,7 @@ def create_courier(
 @api.get("/delivery/orders", tags=["delivery"])
 def list_delivery_orders(
     branch_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "dispatcher", "cashier")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
@@ -6384,7 +6496,7 @@ def list_delivery_orders(
         assignment = assignments.get(order.id)
         result.append(
             {
-                "order": serialize_order(order),
+                "order": serialize_pos_order(order),
                 "delivery": {
                     "id": assignment.id,
                     "courier_id": assignment.courier_id,
@@ -6512,7 +6624,7 @@ def get_dashboard_report(
     branch_id: int,
     date_from: date,
     date_to: date,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "sales_analyst")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
@@ -6523,7 +6635,7 @@ def get_dashboard_report(
 def daily_report(
     branch_id: int,
     day: date | None = None,
-    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier")),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "sales_analyst")),
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, branch_id)
@@ -6684,14 +6796,14 @@ def serialize_payment_evidence(evidence: PaymentEvidence) -> dict:
 def list_payment_evidence(
     branch_id: int,
     status_filter: str | None = Query(default=None, alias="status"),
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier")),
     db: Session = Depends(get_db),
 ):
     branch_for_user(db, user, branch_id)
     statement = (
         select(PaymentEvidence)
         .join(Order, Order.id == PaymentEvidence.order_id)
-        .where(Order.branch_id == branch_id)
+        .where(Order.branch_id == branch_id, *order_access_filters(user))
         .order_by(PaymentEvidence.created_at.desc())
     )
     if status_filter:
@@ -6702,7 +6814,7 @@ def list_payment_evidence(
 @api.get("/payment-evidence/{evidence_id}/image", tags=["payments"])
 async def get_payment_evidence_image(
     evidence_id: int,
-    user: AuthContext = Depends(get_current_user),
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier")),
     db: Session = Depends(get_db),
 ):
     evidence = scoped_payment_evidence_for_user(db, user, evidence_id)
@@ -6727,8 +6839,7 @@ async def upload_payment_evidence(
     user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "cashier", "waiter")),
     db: Session = Depends(get_db),
 ):
-    order = load_order(db, order_id, for_update=True)
-    ensure_branch_scope(user, order.business_id, order.branch_id)
+    order = scoped_order_for_user(db, user, order_id, for_update=True)
     ensure_payment_evidence_upload_allowed(db, order)
     content_type = file.content_type or "application/octet-stream"
     if not content_type.startswith("image/"):
@@ -6808,6 +6919,8 @@ async def review_payment_evidence(
     )
     order = scoped_order_for_user(db, user, evidence.order_id, for_update=True)
     evidence = scoped_payment_evidence_for_user(db, user, evidence_id, for_update=True)
+    if payload.approve and (user.cash_register_ids is not None or order.checkout_register_id is not None):
+        checkout_register(db, user, order, payload.register_id)
     if payload.allocation:
         from .agent_checkout_api import replay, finish
         from .agent_delivery_payments import review_receipt_allocation
@@ -6817,7 +6930,7 @@ async def review_payment_evidence(
             return previous
         tickets, event = review_receipt_allocation(db, user, order, evidence, payload)
         db.flush()
-        result = {"order": serialize_order(order), "evidence": serialize_payment_evidence(evidence),
+        result = {"order": serialize_pos_order(order), "evidence": serialize_payment_evidence(evidence),
             "tickets": [serialize_ticket(ticket, order=order) for ticket in tickets],
             "command_committed": bool(tickets), "appended_item_ids": [],
             "notification": {"event_id": event.id if event else None, "queued": bool(event),
@@ -6837,7 +6950,7 @@ async def review_payment_evidence(
         event = review_request(db, user, order, evidence, payload)
         db.flush()
         addition = getattr(order, "_agent_addition_result", {})
-        result = {"order": serialize_order(order), "evidence": serialize_payment_evidence(evidence),
+        result = {"order": serialize_pos_order(order), "evidence": serialize_payment_evidence(evidence),
                   "tickets": [serialize_ticket(ticket, order=order) for ticket in addition.get("tickets", [])],
                   "appended_item_ids": [item.id for item in addition.get("items", [])],
                   "command_committed": bool(addition.get("tickets")),
@@ -6898,7 +7011,7 @@ async def review_payment_evidence(
         )
         result = {
             "evidence": serialize_payment_evidence(evidence),
-            "order": serialize_order(order),
+            "order": serialize_pos_order(order),
             "notification": {
                 "event_id": notification_event.id if notification_event else None,
                 "event_type": event_type,
@@ -7032,7 +7145,7 @@ async def review_payment_evidence(
     db.flush()
     result = {
         "evidence": serialize_payment_evidence(evidence),
-        "order": serialize_order(load_order(db, order.id)),
+        "order": serialize_pos_order(load_order(db, order.id)),
         "notification": {
             "event_id": notification_event.id if notification_event else None,
             "event_type": notification_event.event_type if notification_event else None,

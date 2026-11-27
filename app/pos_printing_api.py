@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from sqlalchemy import exists, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
-from .auth import AuthContext, get_current_user
+from .auth import AuthContext, get_current_user, order_access_filters
 from .database import get_db
 from .models import AuditEvent, BranchSettings, IdempotencyRecord, KitchenTicket, Order, PrintJob, utcnow
 from .pos_printing import (
@@ -34,6 +34,8 @@ def _order(db: Session, user: AuthContext, order_id: int, *, discovery: bool = F
         statement = statement.where(Order.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(Order.branch_id == user.branch_id)
+    if not (discovery and user.has_role("kitchen")):
+        statement = statement.where(*order_access_filters(user))
     order = db.scalar(statement)
     if order is None:
         raise HTTPException(404, "Order not found")
@@ -136,7 +138,7 @@ def pending_order_printing(branch_id: int, after_order_id: int = Query(0, ge=0),
         KitchenTicket.context_snapshot[INTENT]["queue_pending"].as_boolean().is_(True),
     ))
     orders = list(db.scalars(select(Order).where(Order.business_id == branch.business_id,
-        Order.branch_id == branch.id, Order.id > after_order_id, or_(pending_job, retained_intent))
+        Order.branch_id == branch.id, *order_access_filters(user), Order.id > after_order_id, or_(pending_job, retained_intent))
         .order_by(Order.id).limit(limit + 1)))
     has_more = len(orders) > limit
     page = orders[:limit]

@@ -16,6 +16,8 @@ os.environ["INTEGRATION_SERVICE_TOKEN"] = "test-integration-token"
 os.environ["LEGACY_PUBLIC_READS_ENABLED"] = "true"
 for name in ("SUPABASE_URL", "SUPABASE_JWT_SECRET", "SUPABASE_JWKS_URL", "SUPABASE_SERVICE_ROLE_KEY"):
     os.environ[name] = ""  # Isolated tests must never contact configured live Auth.
+os.environ["DEVICE_AUTH_SECRET"] = "isolated-device-key-for-member-tests"
+os.environ["SMTP_HOST"] = ""
 os.environ["AUTH_ADMIN_SECRET"] = "isolated-password-operation-secret-for-tests"
 for name in ("QZ_TRAY_CERTIFICATE", "QZ_TRAY_PRIVATE_KEY", "QZ_TRAY_CERTIFICATE_FILE", "QZ_TRAY_PRIVATE_KEY_FILE"):
     os.environ[name] = ""  # Tests must never read the local printing identity.

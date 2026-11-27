@@ -87,7 +87,8 @@ async def private_password_reset_responses(request, call_next):
     request.state.request_id = str(uuid4())
     response = await call_next(request)
     response.headers["X-Request-Id"] = request.state.request_id
-    if request.url.path.startswith("/api/v1/admin/businesses/") and "/password-reset" in request.url.path:
+    if (request.url.path.startswith(("/api/v1/settings/members", "/api/v1/staff-invitations", "/api/v1/auth/devices"))
+            or (request.url.path.startswith("/api/v1/admin/businesses/") and "/password-reset" in request.url.path)):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -107,7 +108,7 @@ async def redact_validation_secrets(request, exc: RequestValidationError):
     errors = []
     for error in exc.errors():
         safe_error = dict(error)
-        if request.url.path.startswith("/api/v1/integrations/"):
+        if request.url.path.startswith(("/api/v1/integrations/", "/api/v1/settings/members", "/api/v1/staff-invitations", "/api/v1/auth/devices")):
             safe_error.pop("input", None)
             safe_error.pop("ctx", None)
         location = [str(part).lower() for part in safe_error.get("loc", [])]
@@ -168,8 +169,8 @@ async def branch_websocket(websocket: WebSocket, branch_id: int):
                               reason="Auth temporarily unavailable" if unavailable else "Unauthorized")
         return
 
-    await hub.connect(branch_id, websocket)
     websocket.state.authorize = lambda: websocket_user(websocket, branch)
+    await hub.connect(branch_id, websocket)
     try:
         await websocket.send_json({"event": "connected", "payload": {"branch_id": branch_id}})
         while True:

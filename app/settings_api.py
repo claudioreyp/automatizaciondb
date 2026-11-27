@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -13,7 +14,7 @@ from uuid import uuid4
 import httpx
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,6 +28,7 @@ from .models import (
     AuditEvent,
     Branch,
     BranchSettings,
+    CashRegister,
     Business,
     DeliveryBand,
     IdempotencyRecord,
@@ -86,7 +88,6 @@ from .settings_service import (
     device_from_token,
     get_or_create_branch_settings,
     get_or_create_primary_schedule,
-    hash_pin,
     issue_pairing_code,
     lock_staff_business,
     qz_certificate,
@@ -109,9 +110,14 @@ from .settings_service import (
     serialize_staff_member,
     staff_management_capabilities,
     staff_member_capabilities,
+    staff_branches,
     sync_legacy_branch_fields,
     verify_staff_pin,
 )
+from .staff_email import deliver_confirmation as _deliver_staff_invitation, issue_confirmation, revoke_email, send_password_reset
+from .staff_pin import assign_pin, matching_staff
+from .models import StaffEmailConfirmation
+from .device_auth import aware, digest, secret
 from .storage import delete_private_file, load_private_file, store_private_file
 
 
@@ -540,7 +546,7 @@ def archive_branch_profile(
     db: Session = Depends(get_db),
 ):
     branch = scoped_branch(db, user, branch_id)
-    require_settings_permission(db, user, branch.business_id, "branch")
+    require_settings_permission(db, user, branch.business_id, "archive_branch")
     key = _key(idempotency_key)
     scope = f"settings.branch.{branch.id}.archive"
     if existing := get_idempotent_response(db, scope, key, branch.business_id):
@@ -1097,6 +1103,8 @@ def _staff_member(
             .with_for_update().execution_options(populate_existing=True)
         )
     require_settings_permission(db, user, member.business_id, "members")
+    if user.branch_ids is not None and not set(staff_branches(db, member.id)).intersection(user.branch_ids):
+        raise HTTPException(404, "Staff member not found")
     return member
 
 
@@ -1115,67 +1123,47 @@ def _device_response(device: PairedDevice) -> dict:
     }
 
 
-async def _deliver_staff_invitation(invitation: Invitation, raw_token: str) -> dict:
-    settings = get_settings()
-    redirect_url = f"{settings.invite_redirect_url}?token={raw_token}"
-    delivery_status = "not_configured"
-    if settings.supabase_url and settings.supabase_service_role_key:
-        try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                response = await client.post(
-                    f"{settings.supabase_url.rstrip('/')}/auth/v1/invite",
-                    headers={
-                        "apikey": settings.supabase_service_role_key,
-                        "Authorization": f"Bearer {settings.supabase_service_role_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "email": invitation.email,
-                        "redirect_to": redirect_url,
-                        "data": {
-                            "impulsa_invitation_id": invitation.id,
-                            "business_id": invitation.business_id,
-                        },
-                    },
-                )
-                response.raise_for_status()
-                delivery_status = "sent"
-        except httpx.HTTPError:
-            delivery_status = "failed"
-    result = {"id": invitation.id, "status": invitation.status, "delivery_status": delivery_status}
-    if settings.is_development:
-        result["development_accept_url"] = redirect_url
+def _staff_mutation_signature(payload):
+    fields = payload.model_dump(exclude_unset=True, exclude={"initial_password", "pin"})
+    for field in ("initial_password", "pin"):
+        if field in payload.model_fields_set:
+            value = getattr(payload, field)
+            fields[field] = value.get_secret_value() if value else None
+    return hmac.digest(secret(), json.dumps(fields, sort_keys=True).encode(), "sha256").hex()
+
+
+def _replay_staff_change(db, scope, key, business_id, signature):
+    record = get_idempotent_response(db, scope, key, business_id)
+    if record is not None:
+        saved_signature = record.get("_staff_signature")
+        if saved_signature and not hmac.compare_digest(saved_signature, signature):
+            raise HTTPException(409, "La clave de reintento pertenece a otra operación.")
+        return {field: value for field, value in record.items() if field != "_staff_signature"}
+
+
+def _save_staff_change(db, scope, key, member, result, confirmation=None, signature=None):
+    receipt = {**result, "_staff_signature": signature} if signature else dict(result)
+    if not confirmation:
+        _save(db, scope=scope, key=key, business_id=member.business_id, response=receipt)
+        return result
+    row, token, code = confirmation
+    email, member_id, business_id = row.email, member.id, member.business_id
+    business_name = db.get(Business, business_id).name
+    result["invitation"] = {"id": member_id, "status": "pending", "delivery_status": "pending"}
+    _save(db, scope=scope, key=key, business_id=business_id, response={**receipt, "invitation": result["invitation"]})
+    # The member and proof exist before the email can be delivered. A retry of the
+    # same operation replays the receipt; a new resend explicitly rotates the proof.
+    status = _deliver_staff_invitation(email, member_id, token, code, business_name)
+    lock_staff_business(db, business_id)
+    current = db.get(StaffEmailConfirmation, member_id, populate_existing=True)
+    if current and current.token_hash == digest(token):
+        current.delivery_status = status
+    result = {**result, "invitation": {**result["invitation"], "delivery_status": status}}
+    record = db.scalar(select(IdempotencyRecord).where(IdempotencyRecord.scope == scope,
+        IdempotencyRecord.idempotency_key == key, IdempotencyRecord.business_id == business_id))
+    record.response_body = {**record.response_body, "invitation": result["invitation"]}
+    db.commit()
     return result
-
-
-def _create_staff_invitation(
-    db: Session,
-    user: AuthContext,
-    member: StaffMember,
-    role: str,
-    branch_ids: list[int],
-) -> tuple[Invitation, str]:
-    for pending in db.scalars(
-        select(Invitation).where(
-            Invitation.business_id == member.business_id,
-            Invitation.email == member.email,
-            Invitation.status == "pending",
-        )
-    ):
-        pending.status = "superseded"
-    raw_token = secrets.token_urlsafe(36)
-    invitation = Invitation(
-        business_id=member.business_id,
-        branch_id=branch_ids[0] if len(branch_ids) == 1 else None,
-        email=member.email,
-        role=role,
-        token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
-        expires_at=utcnow() + timedelta(days=7),
-        created_by=user.user_id,
-    )
-    db.add(invitation)
-    db.flush()
-    return invitation, raw_token
 
 
 @router.get("/members")
@@ -1183,6 +1171,8 @@ def list_staff_members(
     business_id: int | None = None,
     branch_id: int | None = None,
     include_archived: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
     user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1199,7 +1189,18 @@ def list_staff_members(
         ).where(StaffMemberBranch.branch_id == branch_id)
     if not include_archived:
         statement = statement.where(StaffMember.active.is_(True), StaffMember.archived_at.is_(None))
-    members = list(db.scalars(statement.order_by(StaffMember.first_name, StaffMember.id)))
+    register_query = select(CashRegister).join(Branch, Branch.id == CashRegister.branch_id).where(
+        CashRegister.business_id == resolved, CashRegister.active.is_(True), CashRegister.archived_at.is_(None),
+        Branch.active.is_(True), Branch.archived_at.is_(None),
+    )
+    if user.branch_ids is not None:
+        statement = statement.where(StaffMember.id.in_(select(StaffMemberBranch.staff_member_id).where(
+            StaffMemberBranch.branch_id.in_(user.branch_ids), StaffMemberBranch.business_id == resolved)))
+        register_query = register_query.where(CashRegister.branch_id.in_(user.branch_ids))
+    cash_registers = [{"id": reg.id, "branch_id": reg.branch_id, "name": reg.name}
+                     for reg in db.scalars(register_query.order_by(CashRegister.branch_id, CashRegister.name, CashRegister.id))]
+    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+    members = list(db.scalars(statement.order_by(StaffMember.first_name, StaffMember.id).offset((page - 1) * page_size).limit(page_size)))
     owner_count = active_owner_count(db, resolved)
     items = []
     for item in members:
@@ -1209,12 +1210,15 @@ def list_staff_members(
             item, user, serialized["roles"],
             can_manage_admins=capabilities["can_manage_admins"], owner_count=owner_count,
         )
+        if user.branch_ids is not None and not set(serialized["branch_ids"]).issubset(user.branch_ids):
+            serialized["capabilities"] = {"can_edit": False, "can_archive": False}
         items.append(serialized)
-    return {"items": items, "total": len(items), "capabilities": capabilities}
+    return {"items": items, "total": total, "page": page, "page_size": page_size,
+            "cash_registers": cash_registers, "capabilities": capabilities}
 
 
 @router.post("/members", status_code=201)
-async def create_staff_member(
+def create_staff_member(
     payload: StaffMemberCreate,
     idempotency_key: IdempotencyHeader = None,
     business_id: int | None = None,
@@ -1224,9 +1228,10 @@ async def create_staff_member(
     resolved = _business_id(user, business_id)
     key = _key(idempotency_key)
     lock_staff_business(db, resolved)
-    require_staff_management_change(db, user, resolved, roles=payload.roles)
+    require_staff_management_change(db, user, resolved, roles=payload.roles, branch_ids=payload.branch_ids)
     scope = "settings.members.create"
-    if existing := get_idempotent_response(db, scope, key, resolved):
+    signature = _staff_mutation_signature(payload)
+    if existing := _replay_staff_change(db, scope, key, resolved, signature):
         return existing
     normalized_email = payload.email.strip().lower() if payload.email else None
     if normalized_email and db.scalar(
@@ -1241,19 +1246,13 @@ async def create_staff_member(
         email=normalized_email,
         first_name=payload.first_name.strip(),
         last_name=payload.last_name.strip(),
-        pin_hash=hash_pin(payload.pin.get_secret_value()) if payload.pin else None,
         email_access=payload.email_access,
     )
+    assign_pin(db, member, payload.pin.get_secret_value())
     db.add(member)
     db.flush()
-    replace_staff_access(db, member, roles=payload.roles, branch_ids=payload.branch_ids)
-    invitation_result = None
-    invitation_data = None
-    if payload.email_access and member.email:
-        invitation, raw_token = _create_staff_invitation(
-            db, user, member, payload.roles[0], payload.branch_ids
-        )
-        invitation_data = (invitation, raw_token)
+    replace_staff_access(db, member, roles=payload.roles, branch_ids=payload.branch_ids, cash_register_ids=payload.cash_register_ids)
+    confirmation = issue_confirmation(db, member, payload.initial_password) if member.email_access else None
     db.flush()
     response = serialize_staff_member(db, member)
     audit(
@@ -1266,11 +1265,7 @@ async def create_staff_member(
         {"roles": payload.roles, "branch_ids": payload.branch_ids},
         actor_display_name=_actor(db, user),
     )
-    response = _save(db, scope=scope, key=key, business_id=resolved, response=response)
-    if invitation_data:
-        invitation_result = await _deliver_staff_invitation(*invitation_data)
-        response = {**response, "invitation": invitation_result}
-    return response
+    return _save_staff_change(db, scope, key, member, response, confirmation, signature)
 
 
 @router.get("/members/{member_id}")
@@ -1297,13 +1292,14 @@ def update_staff_member(
     )
     key = _key(idempotency_key)
     scope = f"settings.member.{member.id}.update"
-    if existing := get_idempotent_response(db, scope, key, member.business_id):
+    signature = _staff_mutation_signature(payload)
+    if existing := _replay_staff_change(db, scope, key, member.business_id, signature):
         return existing
     if not member.active or member.archived_at is not None:
         raise HTTPException(status_code=409, detail="Staff member is archived")
     assert_version(member.version, payload.expected_version)
     values = payload.model_dump(
-        exclude={"expected_version", "pin", "roles", "branch_ids"}, exclude_unset=True
+        exclude={"expected_version", "initial_password", "pin", "roles", "branch_ids", "cash_register_ids"}, exclude_unset=True
     )
     if "email" in values and values["email"]:
         values["email"] = values["email"].strip().lower()
@@ -1316,25 +1312,37 @@ def update_staff_member(
         )
         if duplicate:
             raise HTTPException(status_code=409, detail="A staff member already uses this email")
+    if "email_access" in values and values["email_access"] is None:
+        raise HTTPException(422, "Indica si el miembro tendrá acceso por correo.")
+    enabled = values.get("email_access", member.email_access)
+    email_changed = values.get("email", member.email) != member.email
+    needs_confirmation = enabled and (not member.email_access or email_changed
+        or (payload.initial_password and not member.auth_user_id))
+    if payload.initial_password and not needs_confirmation:
+        raise HTTPException(422, "Para cambiar una contraseña confirmada solicita la recuperación al titular.")
+    if email_changed or (member.email_access and not enabled):
+        revoke_email(db, member)
     for field, value in values.items():
         setattr(member, field, value)
     if payload.pin is not None:
-        member.pin_hash = hash_pin(payload.pin.get_secret_value())
+        assign_pin(db, member, payload.pin.get_secret_value())
     current_roles = [item.role for item in db.scalars(
         select(StaffMemberRole).where(StaffMemberRole.staff_member_id == member.id)
     )]
     current_branches = [item.branch_id for item in db.scalars(
         select(StaffMemberBranch).where(StaffMemberBranch.staff_member_id == member.id)
     )]
-    if payload.roles is not None or payload.branch_ids is not None:
+    if payload.roles is not None or payload.branch_ids is not None or payload.cash_register_ids is not None:
         replace_staff_access(
             db,
             member,
             roles=payload.roles if payload.roles is not None else current_roles,
             branch_ids=payload.branch_ids if payload.branch_ids is not None else current_branches,
+            cash_register_ids=payload.cash_register_ids,
         )
     if member.email_access and not member.email:
         raise HTTPException(status_code=422, detail="Email access requires an email address")
+    confirmation = issue_confirmation(db, member, payload.initial_password) if needs_confirmation else None
     member.version += 1
     db.flush()
     response = serialize_staff_member(db, member)
@@ -1348,7 +1356,55 @@ def update_staff_member(
         {"roles_changed": payload.roles is not None, "branches_changed": payload.branch_ids is not None},
         actor_display_name=_actor(db, user),
     )
-    return _save(db, scope=scope, key=key, business_id=member.business_id, response=response)
+    return _save_staff_change(db, scope, key, member, response, confirmation, signature)
+
+
+@router.post("/members/{member_id}/resend-confirmation")
+def resend_staff_confirmation(member_id: int, idempotency_key: IdempotencyHeader = None,
+                             user: AuthContext = Depends(get_current_user), db: Session = Depends(get_db)):
+    member = _staff_member(db, user, member_id, for_update=True)
+    require_staff_management_change(db, user, member.business_id, member=member)
+    scope, key = f"staff.email.resend.{member.id}", _key(idempotency_key)
+    if previous := get_idempotent_response(db, scope, key, member.business_id):
+        return previous
+    if not member.active or not member.email_access or not member.email or member.auth_user_id:
+        raise HTTPException(409, "Este miembro no tiene una confirmación pendiente.")
+    pending = db.get(StaffEmailConfirmation, member.id)
+    if pending and pending.delivery_status == "sent" and aware(pending.issued_at) + timedelta(seconds=60) > utcnow():
+        raise HTTPException(429, "Espera un minuto para reenviar la confirmación.")
+    confirmation = issue_confirmation(db, member)
+    audit(db, user, "settings.member.email_resent", "staff_member", member.id, member.business_id)
+    return _save_staff_change(db, scope, key, member, {"email_status": "pending"}, confirmation)
+
+
+@router.post("/members/{member_id}/request-password-reset")
+def reset_staff_password(member_id: int, idempotency_key: IdempotencyHeader = None,
+                         user: AuthContext = Depends(get_current_user), db: Session = Depends(get_db)):
+    member = _staff_member(db, user, member_id, for_update=True)
+    require_staff_management_change(db, user, member.business_id, member=member)
+    scope, key = f"staff.email.reset.{member.id}", _key(idempotency_key)
+    if previous := get_idempotent_response(db, scope, key, member.business_id):
+        if previous["delivery_status"] == "pending":
+            raise HTTPException(409, "La solicitud de recuperación ya está en curso.")
+        if previous["delivery_status"] == "failed":
+            raise HTTPException(previous["error_status"], previous["detail"])
+        return previous
+    if not member.active or not member.email_access or not member.email or not member.auth_user_id:
+        raise HTTPException(409, "El miembro debe confirmar primero su acceso por correo.")
+    email, business_id = member.email, member.business_id
+    audit(db, user, "settings.member.password_reset_requested", "staff_member", member.id, business_id)
+    _save(db, scope=scope, key=key, business_id=business_id, response={"delivery_status": "pending"})
+    record = db.scalar(select(IdempotencyRecord).where(IdempotencyRecord.scope == scope,
+        IdempotencyRecord.idempotency_key == key, IdempotencyRecord.business_id == business_id))
+    try:
+        send_password_reset(email)
+    except HTTPException as exc:
+        record.response_body = {"delivery_status": "failed", "error_status": exc.status_code, "detail": exc.detail}
+        db.commit()
+        raise
+    record.response_body = {"delivery_status": "sent"}
+    db.commit()
+    return record.response_body
 
 
 @router.delete("/members/{member_id}")
@@ -1369,6 +1425,7 @@ def delete_staff_member(
         raise HTTPException(status_code=409, detail="Staff member is archived")
     assert_version(member.version, payload.expected_version)
     archive_staff_member(db, member, user.user_id)
+    revoke_email(db, member)
     response = serialize_staff_member(db, member)
     audit(
         db,
@@ -1569,10 +1626,10 @@ def verify_device_pin(
     db: Session = Depends(get_db),
 ):
     device = device_from_token(db, x_device_token)
+    lock_staff_business(db, device.business_id)
+    device = device_from_token(db, x_device_token)
     key = _key(idempotency_key)
     scope = f"settings.device.{device.id}.pin.verify"
-    if existing := get_idempotent_response(db, scope, key, device.business_id):
-        return existing
     member = db.scalar(
         select(StaffMember)
         .join(StaffMemberBranch, StaffMemberBranch.staff_member_id == StaffMember.id)
@@ -1585,9 +1642,20 @@ def verify_device_pin(
         )
         .with_for_update()
     )
-    if not member or not verify_staff_pin(db, member, payload.pin.get_secret_value()):
+    pin = payload.pin.get_secret_value()
+    if not member or not verify_staff_pin(db, member, pin):
         db.commit()
         raise HTTPException(status_code=401, detail="Invalid staff PIN")
+    matches, lookup = matching_staff(db, device.business_id, pin)
+    if len(matches) != 1 or matches[0].id != member.id:
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid staff PIN")
+    member.pin_lookup = lookup
+    if previous := get_idempotent_response(db, scope, key, device.business_id):
+        if previous.get("member", {}).get("id") != member.id or previous["member"].get("version") != member.version:
+            raise HTTPException(409, "El miembro cambió. Inicia otra verificación.")
+        db.commit()
+        return previous
     response = {"verified": True, "member": serialize_staff_member(db, member)}
     return _save(db, scope=scope, key=key, business_id=device.business_id, response=response)
 
@@ -2197,6 +2265,8 @@ def _audit_scope(db: Session, user: AuthContext, business_id: int | None, branch
     effective_branch = user.branch_id if user.branch_id is not None else branch_id
     if effective_branch is not None:
         filters.append(audit_branch_filter(effective_branch))
+    elif user.branch_ids is not None:
+        filters.append(or_(*(audit_branch_filter(item) for item in user.branch_ids)) if user.branch_ids else False)
     return filters
 
 

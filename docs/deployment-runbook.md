@@ -66,6 +66,14 @@ QZ and integration identities were preserved. No migration was run by this step.
 Never show secrets in screenshots, build logs, command output or support reports.
 Do not replay pending print jobs or historical integration events during checks.
 
+## Staff access by PIN and email
+
+The POS API uses `DEVICE_AUTH_SECRET` (at least 32 private characters) for device cookies, staff PIN lookup and confirmation codes. Set `POS_PUBLIC_BASE_URL` to the HTTPS origin employees use to open the POS. Legacy salted PIN hashes are indexed on successful sign-in. A duplicated historical PIN requires the manager to assign an individual PIN in the member form.
+
+Configure the restaurant staff sender in the API service's private environment with `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USERNAME` and `SMTP_PASSWORD`. Use the authorized corporate sender address and the authenticated relay for that address. Port 587 uses STARTTLS and port 465 uses implicit TLS. Supabase Auth also needs its own delivery settings for the existing password-recovery flow. Keep service-role and SMTP credentials in the server secret store.
+
+Creating a member returns its mailbox state and the relay result. If delivery failed or the relay was unconfigured, correct the sender settings and use **Reenviar confirmación**. The member can use the button or type the six-digit code at `/invitacion?personal=1` within 30 minutes. Reissuing a confirmation invalidates the previous link and code. On acceptance, the configured Supabase Auth project creates the verified identity with the proposed password only for new accounts. Existing verified accounts keep their credentials.
+
 ## Pending commercial activation
 
 - Hosting upgrade completed: Vercel Pro + paid Render instance. Monitor capacity,

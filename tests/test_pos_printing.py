@@ -54,9 +54,9 @@ def complete(client, job, headers, body, outcome, key=None):
                              "outcome": outcome}, headers={**headers, "Idempotency-Key": key or str(uuid4())})
 
 
-def ready_jobs(client, tenant, auth_headers):
+def ready_jobs(client, tenant, auth_headers, *, dine_in=False):
     enable(tenant)
-    order = create_order(client, tenant, auth_headers)
+    order = create_order(client, tenant, auth_headers, dine_in=dine_in)
     send_order(client, order, auth_headers)
     return order, jobs(client, order, auth_headers)["items"]
 
@@ -443,7 +443,7 @@ def test_changed_claim_records_failure_without_allowing_stale_redispatch(client,
 
 @pytest.mark.parametrize("role,expected", [("cashier", 200), ("waiter", 200), ("kitchen", 403), ("dispatcher", 403)])
 def test_operational_permissions_and_qz_separate_from_configuration(client, tenant, auth_headers, monkeypatch, role, expected):
-    order, items = ready_jobs(client, tenant, auth_headers)
+    order, items = ready_jobs(client, tenant, auth_headers, dine_in=(role == "waiter"))
     headers = {**auth_headers, "X-Dev-Role": role}
     response = client.get(f"/api/v1/orders/{order['id']}/printing", headers=headers)
     assert response.status_code == expected
@@ -613,7 +613,7 @@ def test_confirmed_order_rollback_does_not_leave_print_jobs(client, tenant, auth
 @pytest.mark.parametrize("role", ["cashier", "waiter", "kitchen"])
 @pytest.mark.parametrize("cut", ["0A0A0A1D5601", "0A1D564100"])
 def test_qz_operational_signing_only_supports_printing_calls(client, tenant, auth_headers, monkeypatch, role, cut):
-    order, _ = ready_jobs(client, tenant, auth_headers)
+    order, _ = ready_jobs(client, tenant, auth_headers, dine_in=(role == "waiter"))
     from app import settings_api
     signed_payloads = []
 
@@ -695,7 +695,7 @@ def manual_request(client, order, headers, body=None, key=None):
 @pytest.mark.parametrize("role", ["cashier", "waiter"])
 @pytest.mark.parametrize("kind", ["customer_receipt", "kitchen_ticket"])
 def test_explicit_manual_print_is_idempotent_and_reprint_is_intentional(client, tenant, auth_headers, role, kind):
-    order, automatic = ready_jobs(client, tenant, auth_headers)
+    order, automatic = ready_jobs(client, tenant, auth_headers, dine_in=(role == "waiter"))
     # Manual printing must still work with both automatic toggles disabled.
     enable(tenant, auto_print_kitchen=False, manual_customer_receipt=True, copies=2, print_language="escpos")
     current = client.get(f"/api/v1/orders/{order['id']}", headers=auth_headers).json()
@@ -719,7 +719,7 @@ def test_explicit_manual_print_is_idempotent_and_reprint_is_intentional(client, 
     assert manual_request(client, current, headers, body, "manual-one").json()["status"] == "printed"
     reprint = manual_request(client, current, headers, body, "intentional-reprint")
     assert reprint.status_code == 201 and reprint.json()["id"] != job["id"]
-    assert len(jobs(client, current, headers)["items"]) == 4
+    assert len(jobs(client, current, headers)["items"]) == len(automatic) + 2
     assert client.get(f"/api/v1/orders/{order['id']}", headers=auth_headers).json() == current
     with SessionLocal() as db:
         events = list(db.scalars(select(AuditEvent).where(AuditEvent.action == "pos.print_job.manually_requested")))

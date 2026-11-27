@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     supabase_jwks_url: str | None = None
     supabase_service_role_key: str | None = None
     supabase_owner_provision_function: str = "provision-pos-owner"
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str | None = None
     invite_redirect_url: str = "http://localhost:5173/invitacion"
     public_api_base_url: str | None = None
     pos_public_base_url: str | None = None

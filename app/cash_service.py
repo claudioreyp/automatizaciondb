@@ -250,6 +250,10 @@ def scoped_cash_register(
         statement = statement.where(CashRegister.business_id == user.business_id)
         if user.branch_id is not None:
             statement = statement.where(CashRegister.branch_id == user.branch_id)
+        if user.branch_ids is not None:
+            statement = statement.where(CashRegister.branch_id.in_(user.branch_ids))
+        if user.cash_register_ids is not None:
+            statement = statement.where(CashRegister.id.in_(user.cash_register_ids))
     if for_update:
         statement = statement.with_for_update().execution_options(populate_existing=True)
     register = db.scalar(statement)
@@ -303,14 +307,30 @@ def open_or_get_cash_session(
     return session, True
 
 
-def resolve_payment_cash_session(
-    db: Session,
-    user: AuthContext,
-    order: Order,
-    *,
-    cash_session_id: int | None,
-    register_id: int | None,
-) -> CashSession:
+def checkout_register(db: Session, user: AuthContext, order: Order, register_id: int | None, *, for_update: bool = False) -> int | None:
+    if order.checkout_register_id is not None:
+        if register_id is not None and register_id != order.checkout_register_id:
+            raise CodedHTTPException(409, "La cuenta se envió a otra caja.", "CHECKOUT_REGISTER_MISMATCH")
+        register_id = order.checkout_register_id
+    if register_id is None and user.cash_register_ids is not None:
+        available = list(db.scalars(select(CashRegister.id).where(
+            CashRegister.id.in_(user.cash_register_ids), CashRegister.branch_id == order.branch_id,
+            CashRegister.business_id == order.business_id, CashRegister.active.is_(True), CashRegister.archived_at.is_(None),
+        )))
+        if not available:
+            raise CodedHTTPException(403, "No tienes una caja asignada en esta sucursal.", "CASH_REGISTER_FORBIDDEN")
+        if len(available) != 1:
+            raise CodedHTTPException(409, "Selecciona una de tus cajas asignadas.", "CASH_REGISTER_AMBIGUOUS")
+        register_id = available[0]
+    if register_id is not None:
+        register = scoped_cash_register(db, user, register_id, for_update=for_update)
+        if register.branch_id != order.branch_id or not register.active or register.archived_at is not None:
+            raise CodedHTTPException(422, "Caja no disponible en esta sucursal.", "CASH_REGISTER_INVALID")
+    return register_id
+
+
+def payment_register_scope(db: Session, user: AuthContext, order: Order,
+                           cash_session_id: int | None, register_id: int | None) -> int | None:
     if cash_session_id is not None:
         candidate_register_id = db.scalar(
             select(CashSession.register_id).where(
@@ -331,11 +351,25 @@ def resolve_payment_cash_session(
                 "Cash period does not belong to the selected register",
                 "CASH_SESSION_REGISTER_MISMATCH",
             )
+        register_id = candidate_register_id
+    return checkout_register(db, user, order, register_id)
+
+
+def resolve_payment_cash_session(
+    db: Session,
+    user: AuthContext,
+    order: Order,
+    *,
+    cash_session_id: int | None,
+    register_id: int | None,
+) -> CashSession:
+    register_id = payment_register_scope(db, user, order, cash_session_id, register_id)
+    if cash_session_id is not None:
         register = lock_cash_register(
             db,
             business_id=order.business_id,
             branch_id=order.branch_id,
-            register_id=candidate_register_id,
+            register_id=register_id,
         )
         session = db.scalar(
             select(CashSession)
@@ -477,6 +511,7 @@ def pending_orders_snapshot(
     business_id: int,
     branch_id: int,
     before: datetime,
+    register_id: int,
 ) -> list[dict]:
     orders = list(
         db.scalars(
@@ -486,6 +521,7 @@ def pending_orders_snapshot(
                 Order.branch_id == branch_id,
                 Order.status.not_in(["draft", "cancelled"]),
                 Order.created_at <= before,
+                or_(Order.checkout_register_id.is_(None), Order.checkout_register_id == register_id),
                 Order.total > 0,
             )
             .order_by(Order.created_at, Order.id)
@@ -613,6 +649,7 @@ def close_cash_cut(
         business_id=session.business_id,
         branch_id=session.branch_id,
         before=now,
+        register_id=register.id,
     )
     if pending_orders and not payload.ignore_pending_orders:
         raise CodedHTTPException(
@@ -620,7 +657,7 @@ def close_cash_cut(
             "Pending orders must be paid or explicitly ignored before closing the cut",
             "CASH_CUT_PENDING_ORDERS",
         )
-    if pending_orders and user.role not in {"superadmin", "owner", "manager", "cashier"}:
+    if pending_orders and not user.has_role("superadmin", "owner", "manager", "cashier"):
         raise CodedHTTPException(
             403,
             "This role cannot ignore pending orders",
@@ -742,6 +779,7 @@ def cut_preview(db: Session, register: CashRegister) -> dict:
         business_id=register.business_id,
         branch_id=register.branch_id,
         before=utcnow(),
+        register_id=register.id,
     )
     return {
         "register": {

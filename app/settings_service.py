@@ -46,7 +46,9 @@ from .models import (
     ScheduleShift,
     ServiceSchedule,
     StaffMember,
+    StaffEmailConfirmation,
     StaffMemberBranch,
+    StaffMemberCashRegister,
     StaffMemberRole,
     utcnow,
 )
@@ -60,29 +62,23 @@ except ImportError:  # pragma: no cover - dependency is required in production
 
 
 TWOPLACES = Decimal("0.01")
-SETTINGS_ROLES = {
-    "owner",
-    "members_manager",
-    "manager",
-    "menu_manager",
-    "cashier",
-    "waiter",
-    "kitchen",
-    "dispatcher",
-}
 ASSIGNABLE_SETTINGS_ROLES = (
-    "owner", "members_manager", "manager", "menu_manager",
-    "cashier", "waiter", "kitchen", "dispatcher",
+    "cashier", "waiter", "kitchen", "sales_analyst", "menu_manager",
+    "branch_manager", "members_manager", "administrator",
 )
+LEGACY_SETTINGS_ROLES = {"owner", "manager", "dispatcher"}
+SETTINGS_ROLES = set(ASSIGNABLE_SETTINGS_ROLES) | LEGACY_SETTINGS_ROLES
+PROTECTED_STAFF_ROLES = {"superadmin", "owner", "administrator", "manager", "members_manager", "menu_manager"}
 PERMISSION_ROLES = {
-    "business": {"superadmin", "owner"},
-    "branch": {"superadmin", "owner", "manager"},
-    "members": {"superadmin", "owner", "members_manager"},
-    "operations": {"superadmin", "owner", "manager", "menu_manager"},
-    "delivery_quotes": {"superadmin", "owner", "manager", "menu_manager", "cashier", "waiter"},
-    "audit": {"superadmin", "owner", "manager"},
-    "printing": {"superadmin", "owner", "manager"},
-    "printing_runtime": {"superadmin", "owner", "manager", "cashier", "waiter", "kitchen"},
+    "business": {"superadmin", "owner", "administrator"},
+    "branch": {"superadmin", "owner", "administrator", "manager", "branch_manager"},
+    "members": {"superadmin", "owner", "administrator", "members_manager"},
+    "archive_branch": {"superadmin", "owner", "administrator", "manager"},
+    "operations": {"superadmin", "owner", "administrator", "manager", "branch_manager"},
+    "delivery_quotes": {"superadmin", "owner", "administrator", "manager", "branch_manager", "cashier", "waiter"},
+    "audit": {"superadmin", "owner", "administrator", "manager", "members_manager"},
+    "printing": {"superadmin", "owner", "administrator", "manager"},
+    "printing_runtime": {"superadmin", "owner", "administrator", "manager", "cashier", "waiter", "kitchen"},
 }
 DEFAULT_PAYMENT_METHODS = {
     "delivery": ["cash", "card", "transfer", "yape", "plin"],
@@ -135,7 +131,7 @@ def effective_roles(db: Session, user: AuthContext, business_id: int) -> set[str
         ).execution_options(populate_existing=True)
     )
     if member is None:
-        return {user.role}
+        return set(user.roles or (user.role,))
     if not member.active or member.archived_at is not None:
         return set()
     # A stale membership/auth role must not restore access removed in Settings.
@@ -180,10 +176,10 @@ def lock_staff_business(db: Session, business_id: int) -> None:
 
 def staff_management_capabilities(db: Session, user: AuthContext, business_id: int) -> dict:
     roles = require_settings_permission(db, user, business_id, "members")
-    can_manage_admins = bool(roles.intersection({"owner", "superadmin"}))
+    can_manage_admins = bool(roles.intersection({"owner", "superadmin", "administrator"}))
     return {
         "assignable_roles": [
-            role for role in ASSIGNABLE_SETTINGS_ROLES if role != "owner" or can_manage_admins
+            role for role in ASSIGNABLE_SETTINGS_ROLES if role not in PROTECTED_STAFF_ROLES or can_manage_admins
         ],
         "can_manage_admins": can_manage_admins,
     }
@@ -209,7 +205,8 @@ def staff_member_capabilities(
 ) -> dict:
     is_owner = "owner" in roles
     can_edit = bool(
-        member.active and member.archived_at is None and (not is_owner or can_manage_admins)
+        member.active and member.archived_at is None and (not PROTECTED_STAFF_ROLES.intersection(roles) or can_manage_admins)
+        and (not is_owner or user.has_role("superadmin") or "owner" in (user.roles or (user.role,)))
     )
     return {
         "can_edit": can_edit,
@@ -227,16 +224,20 @@ def require_staff_management_change(
     branch_ids: list[int] | None = None,
 ) -> None:
     capabilities = staff_management_capabilities(db, user, business_id)
+    current_roles = set(staff_roles(db, member.id)) if member is not None else set()
+    if roles is not None and (set(roles) - current_roles).intersection(LEGACY_SETTINGS_ROLES):
+        raise HTTPException(403, "Este rol histórico ya no se puede asignar.")
+    if user.branch_ids is not None:
+        if branch_ids is not None and not set(branch_ids).issubset(user.branch_ids):
+            raise HTTPException(403, "Solo puedes asignar tus sucursales autorizadas.")
+        if member is not None and not set(staff_branches(db, member.id)).issubset(user.branch_ids):
+            raise HTTPException(403, "Este miembro tiene acceso a sucursales que no administras.")
+    if "owner" in current_roles and not ({"superadmin", "owner"} & set(user.roles or (user.role,))):
+        raise HTTPException(403, "Solo el dueño puede cambiar el acceso de otro dueño.")
     if capabilities["can_manage_admins"]:
         return
-    current_roles = set(staff_roles(db, member.id)) if member is not None else set()
-    if "owner" in current_roles or "owner" in (roles or []):
-        raise HTTPException(status_code=403, detail="Only administrators can manage administrators")
-    if member is not None and (member.auth_user_id == user.user_id or member.id == user.staff_member_id):
-        if roles is not None and not set(roles).issubset(current_roles):
-            raise HTTPException(status_code=403, detail="You cannot expand your own roles")
-        if branch_ids is not None and not set(branch_ids).issubset(staff_branches(db, member.id)):
-            raise HTTPException(status_code=403, detail="You cannot expand your own branch access")
+    if PROTECTED_STAFF_ROLES.intersection(current_roles | set(roles or [])):
+        raise HTTPException(status_code=403, detail="Solo los administradores pueden modificar estos roles.")
 
 
 def require_another_owner(db: Session, member: StaffMember) -> None:
@@ -722,7 +723,14 @@ def staff_branches(db: Session, staff_member_id: int) -> list[int]:
     )
 
 
+def staff_registers(db: Session, member_id: int) -> list[int]:
+    return list(db.scalars(select(StaffMemberCashRegister.register_id).where(
+        StaffMemberCashRegister.staff_member_id == member_id
+    ).order_by(StaffMemberCashRegister.register_id)))
+
+
 def serialize_staff_member(db: Session, member: StaffMember) -> dict:
+    pending = bool(member.active and member.email_access and not member.auth_user_id)
     return {
         "id": member.id,
         "business_id": member.business_id,
@@ -730,9 +738,12 @@ def serialize_staff_member(db: Session, member: StaffMember) -> dict:
         "last_name": member.last_name,
         "email": member.email,
         "email_access": member.email_access,
+        "requires_initial_password": pending and db.get(StaffEmailConfirmation, member.id) is None,
+        "email_status": ("confirmed" if member.auth_user_id else "pending") if member.email_access and member.active else "disabled",
         "pin_configured": bool(member.pin_hash),
         "roles": staff_roles(db, member.id),
         "branch_ids": staff_branches(db, member.id),
+        "cash_register_ids": staff_registers(db, member.id),
         "active": member.active,
         "archived_at": member.archived_at,
         "version": member.version,
@@ -745,9 +756,10 @@ def replace_staff_access(
     *,
     roles: list[str],
     branch_ids: list[int],
+    cash_register_ids: list[int] | None = None,
 ) -> None:
     normalized_roles = sorted(set(roles))
-    if not normalized_roles or set(normalized_roles) - SETTINGS_ROLES:
+    if set(normalized_roles) - SETTINGS_ROLES:
         raise HTTPException(status_code=422, detail="Invalid staff roles")
     normalized_branches = sorted(set(branch_ids))
     if not normalized_branches:
@@ -765,6 +777,27 @@ def replace_staff_access(
         raise HTTPException(status_code=422, detail="One or more branches are outside this business")
     if "owner" not in normalized_roles and "owner" in staff_roles(db, member.id):
         require_another_owner(db, member)
+    needs_registers = bool({"cashier", "waiter"}.intersection(normalized_roles))
+    eligible = list(db.scalars(select(CashRegister).where(
+        CashRegister.business_id == member.business_id, CashRegister.branch_id.in_(normalized_branches),
+        CashRegister.active.is_(True), CashRegister.archived_at.is_(None),
+    ).order_by(CashRegister.id))) if needs_registers else []
+    allowed = {register.id for register in eligible}
+    if cash_register_ids is None:
+        selected = set(staff_registers(db, member.id)) & allowed
+        # A single register per branch is unambiguous for older clients.
+        for branch_id in normalized_branches:
+            options = [register.id for register in eligible if register.branch_id == branch_id]
+            if len(options) == 1:
+                selected.add(options[0])
+    else:
+        selected = set(cash_register_ids)
+    if not selected.issubset(allowed):
+        raise HTTPException(422, "Cajas asignadas incompatibles con el rol o la sucursal.")
+    if needs_registers and {register.branch_id for register in eligible if register.id in selected} != set(normalized_branches):
+        raise HTTPException(422, "Selecciona al menos una caja activa por sucursal para cajeros y meseros.")
+    db.execute(delete(StaffMemberCashRegister).where(StaffMemberCashRegister.staff_member_id == member.id))
+    db.add_all([StaffMemberCashRegister(staff_member_id=member.id, register_id=item) for item in sorted(selected)])
     db.execute(delete(StaffMemberRole).where(StaffMemberRole.staff_member_id == member.id))
     db.execute(delete(StaffMemberBranch).where(StaffMemberBranch.staff_member_id == member.id))
     db.add_all(
@@ -1040,6 +1073,11 @@ def archive_area(db: Session, area: DiningArea) -> None:
 
 
 def archive_register(db: Session, register: CashRegister) -> None:
+    if db.scalar(select(Order.id).where(
+        Order.checkout_register_id == register.id, Order.checkout_started_at.is_not(None),
+        Order.table_released_at.is_(None), Order.status.not_in(["closed", "cancelled", "delivered"]),
+    ).limit(1)):
+        raise HTTPException(409, "Cobra o reabre las cuentas de mesa enviadas a esta caja antes de archivarla.")
     if db.scalar(
         select(CashSession.id).where(
             CashSession.register_id == register.id,
@@ -1072,6 +1110,7 @@ def archive_staff_member(db: Session, member: StaffMember, current_user_id: str)
     member.active = False
     member.archived_at = utcnow()
     member.pin_hash = None
+    member.pin_lookup = None
     member.version += 1
 
 

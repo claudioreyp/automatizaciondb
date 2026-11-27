@@ -148,7 +148,9 @@ def test_email_staff_uses_current_roles_and_allowed_branches(tenant):
         member.active = True
         db.delete(role)
         db.flush()
-        with pytest.raises(HTTPException): auth.resolve_membership(db, "employee", business_id, branch_id)
+        empty = auth.resolve_membership(db, "employee", business_id, branch_id)
+        assert empty.roles == () and empty.role == "staff"
+        assert not empty.has_role("manager", "cashier")
 
 
 def test_open_jwt_socket_is_closed_when_membership_is_revoked(client, tenant, monkeypatch):

@@ -62,6 +62,22 @@ def login(client, member, key="login", pin="8062"):
     return client.post(BASE + "/auth/devices/login", headers=csrf_headers(client, key), json={"member_id": member, "pin": pin})
 
 
+def test_anonymous_pin_login_migrates_unique_legacy_hash_and_rejects_ambiguous_members(client, tenant, auth_headers):
+    first = make_member(tenant)
+    pairing, token = link(client, tenant, auth_headers)
+    assert activate(client, token).status_code == 200
+    body = {"pin": "8062"}
+    for _ in range(2):
+        result = client.post(BASE + "/auth/devices/login", headers=csrf_headers(client, "without-member-id"), json=body)
+        assert result.status_code == 200
+    with SessionLocal() as db:
+        assert db.get(StaffMember, first).pin_lookup
+        assert db.get(PairedDevice, pairing["device"]["id"]).session_staff_id == first
+    make_member(tenant)
+    result = client.post(BASE + "/auth/devices/login", headers=csrf_headers(client, "duplicated-old-pin"), json=body)
+    assert result.status_code == 401
+
+
 def test_pair_activate_login_permissions_and_revocation(client, tenant, auth_headers):
     member = make_member(tenant)
     make_member(tenant, other=True)

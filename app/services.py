@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from .auth import AuthContext, ensure_branch_scope
-from .cash_service import actor_display_name as cash_actor_display_name, cash_reconciliation, resolve_payment_cash_session
+from .cash_service import actor_display_name as cash_actor_display_name, cash_reconciliation, checkout_register, resolve_payment_cash_session
 from .catalog_availability import product_selection_unavailable_reason
 from .selection_rules import effective_minimum
 from .command_revisions import effective_ticket_items, retired_modifier_units
@@ -2074,7 +2074,7 @@ def _confirmed_payment_total(db: Session, order: Order) -> Decimal:
     )
 
 
-def start_table_checkout(db: Session, user: AuthContext, order: Order) -> Order:
+def start_table_checkout(db: Session, user: AuthContext, order: Order, *, register_id: int | None = None) -> Order:
     _ensure_table_order(order)
     if order.table_released_at is not None:
         raise CodedHTTPException(409, "Table is already released", "TABLE_ALREADY_RELEASED")
@@ -2085,11 +2085,17 @@ def start_table_checkout(db: Session, user: AuthContext, order: Order) -> Order:
             "TABLE_HAS_NO_PRODUCTS",
         )
     ensure_no_open_payment_evidence(db, order, "starting table checkout")
+    register_id = checkout_register(db, user, order, register_id, for_update=True)
+    if order.checkout_started_at is not None and order.checkout_register_id is None and register_id is not None:
+        order.checkout_register_id = register_id
+        order.version += 1
     if order.checkout_started_at is None:
+        order.checkout_register_id = register_id
         order.checkout_started_at = utcnow()
         order.version += 1
         create_checkout_print_job(db, order)
-        audit(db, user, "table.checkout_started", "order", order.id, order.business_id)
+        audit(db, user, "table.checkout_started", "order", order.id, order.business_id,
+              {"register_id": register_id} if register_id is not None else None)
     return order
 
 
@@ -2106,6 +2112,7 @@ def reopen_table_checkout(db: Session, user: AuthContext, order: Order) -> Order
     ensure_no_open_payment_evidence(db, order, "reopening table checkout")
     if order.checkout_started_at is not None:
         order.checkout_started_at = None
+        order.checkout_register_id = None
         order.version += 1
         invalidate_checkout_print_jobs(db, order)
         audit(db, user, "table.checkout_reopened", "order", order.id, order.business_id)
@@ -2130,6 +2137,8 @@ def pay_table_checkout(
     ensure_no_open_payment_evidence(db, order, "collecting table payment")
     already_paid = _confirmed_payment_total(db, order)
     remaining = max(money(order.total) - already_paid, Decimal("0"))
+    if order.checkout_register_id is not None or not payment_payloads:
+        checkout_register(db, user, order, order.checkout_register_id)
     requested_total = money(
         sum((money(payload.amount) for payload in payment_payloads), Decimal("0"))
     )

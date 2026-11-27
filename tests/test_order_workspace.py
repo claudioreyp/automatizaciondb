@@ -14,12 +14,13 @@ from app.models import (
 )
 
 
-def create_order(client, tenant, auth_headers, *, quantity=1, key="create-order"):
+def create_order(client, tenant, auth_headers, *, quantity=1, key="create-order", table_id=None):
     response = client.post(
         "/api/v1/orders",
         json={
             "branch_id": tenant["branch_id"],
-            "channel": "counter",
+            "channel": "dine_in" if table_id else "counter",
+            "table_id": table_id,
             "source": "pos",
             "customer_name": "Claudio Rey",
             "customer_phone": "+51944197385",
@@ -819,12 +820,14 @@ def test_dine_in_order_can_transfer_table_after_send(
         assert db.get(RestaurantTable, target_table_id).status == "occupied"
 
 
+@pytest.mark.parametrize(("at_table", "expected"), [(True, 200), (False, 404)])
 def test_waiter_can_register_kitchen_ticket_print(
-    client,
-    tenant,
-    auth_headers,
+    client, tenant, auth_headers, at_table, expected,
 ):
-    order = create_order(client, tenant, auth_headers, key="waiter-print-create")
+    order = create_order(
+        client, tenant, auth_headers, key="waiter-print-create",
+        table_id=tenant["table_id"] if at_table else None,
+    )
     sent = confirm_and_send(client, order, auth_headers, key="waiter-print-confirm")
     waiter_headers = {
         **auth_headers,
@@ -835,8 +838,10 @@ def test_waiter_can_register_kitchen_ticket_print(
         f"/api/v1/kitchen/tickets/{sent['tickets'][0]['id']}/print",
         headers=waiter_headers,
     )
-    assert printed.status_code == 200, printed.text
-    assert printed.json()["print_count"] == 1
+    assert printed.status_code == expected, printed.text
+    with SessionLocal() as db:
+        ticket = db.get(KitchenTicket, sent["tickets"][0]["id"])
+        assert ticket.print_count == (1 if at_table else 0)
 
 
 def test_kitchen_ticket_list_includes_dine_in_order_and_table_context(

@@ -21,17 +21,19 @@ with tempfile.TemporaryDirectory(prefix="pos-agent-e2e-") as directory:
     config.set_main_option("script_location", str(root / "migrations"))
     command.upgrade(config, "head")
     from app.database import SessionLocal, engine
-    from app.models import Branch, Business, ModuleEntitlement, StaffMember, StaffMemberBranch, StaffMemberRole
+    from app.models import Branch, Business, CashRegister, ModuleEntitlement, StaffMember, StaffMemberBranch, StaffMemberRole
     from app.settings_service import hash_pin
     with SessionLocal.begin() as db:
         business = Business(slug="agent-isolated", name="Restaurante de prueba")
         db.add(business); db.flush()
         branch = Branch(business_id=business.id, slug="main", name="Sucursal de prueba")
         db.add(branch); db.flush()
+        db.add_all([CashRegister(business_id=business.id, branch_id=branch.id, name="Caja salón", is_default=True),
+                    CashRegister(business_id=business.id, branch_id=branch.id, name="Caja terraza")])
         for module in ["pos", "orders", "cash", "kitchen", "tables", "delivery", "menu"]:
             db.add(ModuleEntitlement(business_id=business.id, module=module, enabled=True))
-        for role, name in [("owner", "Responsable"), ("cashier", "Cajera")]:
-            member = StaffMember(business_id=business.id, first_name=name, last_name="Prueba", pin_hash=hash_pin("8062"))
+        for role, name, pin in [("owner", "Responsable", "7149"), ("cashier", "Cajera", "8062")]:
+            member = StaffMember(business_id=business.id, first_name=name, last_name="Prueba", pin_hash=hash_pin(pin))
             db.add(member); db.flush()
             db.add_all([StaffMemberRole(business_id=business.id, staff_member_id=member.id, role=role),
                         StaffMemberBranch(business_id=business.id, staff_member_id=member.id, branch_id=branch.id)])

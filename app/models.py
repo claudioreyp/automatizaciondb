@@ -509,6 +509,7 @@ class Order(Base, TimestampMixin):
     whatsapp_message_id: Mapped[str | None] = mapped_column(String(180), index=True)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     sent_to_kitchen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checkout_register_id: Mapped[int | None] = mapped_column(ForeignKey("cash_registers.id", ondelete="SET NULL"), index=True)
     checkout_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     table_released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -1066,6 +1067,7 @@ class StaffMember(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("business_id", "auth_user_id", name="uq_staff_business_auth_user"),
         UniqueConstraint("business_id", "email", name="uq_staff_business_email"),
+        Index("uq_staff_pin_lookup", "business_id", "pin_lookup", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -1075,12 +1077,36 @@ class StaffMember(Base, TimestampMixin):
     first_name: Mapped[str] = mapped_column(String(120))
     last_name: Mapped[str] = mapped_column(String(120), default="")
     pin_hash: Mapped[str | None] = mapped_column(Text)
+    pin_lookup: Mapped[str | None] = mapped_column(String(64))
     email_access: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     failed_pin_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     pin_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+
+
+class StaffEmailConfirmation(Base):
+    __tablename__ = "staff_email_confirmations"
+
+    staff_member_id: Mapped[int] = mapped_column(ForeignKey("staff_members.id", ondelete="CASCADE"), primary_key=True)
+    email: Mapped[str] = mapped_column(String(240), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    code_hash: Mapped[str] = mapped_column(String(64))
+    code_lookup: Mapped[str] = mapped_column(String(64), index=True)
+    password_hash: Mapped[str | None] = mapped_column(Text)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    delivery_status: Mapped[str] = mapped_column(String(24), default="pending")
+
+
+class StaffCodeLimit(Base):
+    __tablename__ = "staff_code_limits"
+
+    bucket: Mapped[int] = mapped_column(Integer, primary_key=True)
+    window: Mapped[int] = mapped_column(Integer)
+    count: Mapped[int] = mapped_column(Integer)
 
 
 class StaffMemberRole(Base):
@@ -1103,6 +1129,13 @@ class StaffMemberBranch(Base):
         ForeignKey("branches.id", ondelete="CASCADE"), primary_key=True
     )
     business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+
+
+class StaffMemberCashRegister(Base):
+    __tablename__ = "staff_member_cash_registers"
+
+    staff_member_id: Mapped[int] = mapped_column(ForeignKey("staff_members.id", ondelete="CASCADE"), primary_key=True)
+    register_id: Mapped[int] = mapped_column(ForeignKey("cash_registers.id", ondelete="CASCADE"), primary_key=True)
 
 
 class PairedDevice(Base, TimestampMixin):

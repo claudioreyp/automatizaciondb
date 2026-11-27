@@ -25,7 +25,7 @@ from .printing_settings import printing_json
 logger = logging.getLogger(__name__)
 INTENT = "_pos_printing"
 TRANSPORT = "pos-local-v1"
-OPERATIONAL_ROLES = {"superadmin", "owner", "manager", "cashier", "waiter"}
+OPERATIONAL_ROLES = {"superadmin", "owner", "administrator", "manager", "cashier", "waiter"}
 
 
 class PrintItem(BaseModel):

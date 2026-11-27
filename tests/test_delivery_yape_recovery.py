@@ -119,7 +119,8 @@ def test_courier_delivery_requires_explicit_current_authorized_confirmation(clie
     if change == "waiter": h = {**h, "X-Dev-Role": "waiter"}
     if change == "stale": body["expected_version"] -= 1
     response = client.post(f"/api/v1/orders/{order['id']}/transition", headers=h, json=body)
-    assert response.status_code in {403, 409, 422}, response.text
+    expected = {404} if change == "waiter" else {403, 409, 422}
+    assert response.status_code in expected, response.text
     with SessionLocal() as db:
         assert db.get(Order, order["id"]).status == "dispatched"
         assert db.get(OrderPaymentRequest, request_id).snapshot.get("courier_collection_pending") is None

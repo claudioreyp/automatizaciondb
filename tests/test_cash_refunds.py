@@ -159,7 +159,7 @@ def test_cancellation_requires_key_reason_exact_methods_and_cash_period_presence
 
 
 def test_unpaid_cancel_is_voided_and_never_opens_cash_or_fabricates_refund(client, tenant, auth_headers):
-    order = create_order(client, tenant, auth_headers, key="unpaid-cancel")
+    order = create_order(client, tenant, auth_headers, key="unpaid-cancel", channel="dine_in")
     sent = confirm_and_send(client, order, auth_headers, key="unpaid-send")["order"]
     waiter = {**auth_headers, "X-Dev-Role": "waiter"}
     current = cancellation(client, order["id"], waiter)
@@ -173,7 +173,7 @@ def test_unpaid_cancel_is_voided_and_never_opens_cash_or_fabricates_refund(clien
 
 
 def test_paid_cancellation_permissions_scope_and_legacy_transition_are_preserved(client, tenant, auth_headers):
-    order = paid_order(client, tenant, auth_headers)
+    order = paid_order(client, tenant, auth_headers, channel="dine_in")
     current = cancellation(client, order["id"], auth_headers)
     body = cancel_body(current, tenant["register_id"], [{"method": "cash", "amount": 20}])
     waiter = {**auth_headers, "X-Dev-Role": "waiter"}

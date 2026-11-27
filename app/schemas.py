@@ -598,6 +598,10 @@ class OrderCommand(ApiModel):
     expected_version: int | None = None
 
 
+class TableCheckoutStart(OrderCommand):
+    register_id: int | None = Field(default=None, gt=0)
+
+
 class OrderTransition(ApiModel):
     status: Literal["preparing", "ready", "dispatched", "delivered", "closed", "cancelled"]
     expected_version: int | None = None
@@ -849,6 +853,9 @@ class LegacyDraftCreate(ApiModel):
 
 
 SettingsRole = Literal[
+    "administrator",
+    "branch_manager",
+    "sales_analyst",
     "owner",
     "members_manager",
     "manager",
@@ -996,21 +1003,44 @@ class SettingsTimesUpdate(ApiModel):
         return self
 
 
-class StaffMemberCreate(ApiModel):
+class StaffMemberCredentials(ApiModel):
+    initial_password: SecretStr | None = None
+
+    @field_validator("initial_password")
+    @classmethod
+    def validate_initial_password(cls, value):
+        if value is not None:
+            password = value.get_secret_value()
+            if (len(password) < 12 or len(password.encode()) > 72
+                    or not any(c.isupper() for c in password) or not any(c.islower() for c in password)
+                    or not any(c.isdigit() for c in password) or not any(not c.isalnum() and not c.isspace() for c in password)):
+                raise ValueError("Usa al menos 12 caracteres, mayúsculas, minúsculas, números y un símbolo (máximo 72 bytes).")
+        return value
+
+    @field_validator("first_name", "last_name", check_fields=False)
+    @classmethod
+    def validate_name(cls, value):
+        if not value or not value.strip():
+            raise ValueError("Ingresa el nombre y los apellidos del miembro.")
+        return value.strip()
+
+
+class StaffMemberCreate(StaffMemberCredentials):
     first_name: str = Field(min_length=1, max_length=120)
-    last_name: str = Field(default="", max_length=120)
-    email: str | None = Field(default=None, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    last_name: str = Field(min_length=1, max_length=120)
+    email: str | None = Field(default=None, max_length=240, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     email_access: bool = False
-    pin: SecretStr | None = None
-    roles: list[SettingsRole] = Field(min_length=1)
+    pin: SecretStr
+    roles: list[SettingsRole] = Field(default_factory=list)
     branch_ids: list[int] = Field(min_length=1)
+    cash_register_ids: list[int] | None = None
 
     @field_validator("pin")
     @classmethod
     def validate_pin(cls, value: SecretStr | None):
         if value is not None:
             raw = value.get_secret_value()
-            if len(raw) != 4 or not raw.isdigit():
+            if len(raw) != 4 or (not raw.isascii() or not raw.isdigit()):
                 raise ValueError("PIN must contain exactly four digits")
         return value
 
@@ -1021,14 +1051,15 @@ class StaffMemberCreate(ApiModel):
         return self
 
 
-class StaffMemberUpdate(ApiModel):
+class StaffMemberUpdate(StaffMemberCredentials):
     first_name: str | None = Field(default=None, min_length=1, max_length=120)
     last_name: str | None = Field(default=None, max_length=120)
-    email: str | None = Field(default=None, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    email: str | None = Field(default=None, max_length=240, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     email_access: bool | None = None
     pin: SecretStr | None = None
     roles: list[SettingsRole] | None = None
     branch_ids: list[int] | None = None
+    cash_register_ids: list[int] | None = None
     expected_version: int = Field(ge=1)
 
     @field_validator("pin")
@@ -1036,7 +1067,7 @@ class StaffMemberUpdate(ApiModel):
     def validate_pin(cls, value: SecretStr | None):
         if value is not None:
             raw = value.get_secret_value()
-            if len(raw) != 4 or not raw.isdigit():
+            if len(raw) != 4 or (not raw.isascii() or not raw.isdigit()):
                 raise ValueError("PIN must contain exactly four digits")
         return value
 

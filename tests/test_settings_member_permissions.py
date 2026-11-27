@@ -19,10 +19,8 @@ from app.models import (
 from app.schemas import ArchiveRequest, StaffMemberUpdate
 
 
-ROLES = [
-    "owner", "members_manager", "manager", "menu_manager",
-    "cashier", "waiter", "kitchen", "dispatcher",
-]
+ROLES = ["cashier", "waiter", "kitchen", "sales_analyst", "menu_manager", "branch_manager", "members_manager", "administrator"]
+PERSONNEL_ASSIGNABLE = ["cashier", "waiter", "kitchen", "sales_analyst", "branch_manager"]
 
 
 @pytest.fixture(autouse=True)
@@ -91,11 +89,11 @@ def test_capabilities_use_persisted_roles_and_business_wide_owner_count(client, 
     response = client.get(url, headers=manager_headers)
     assert response.status_code == 200
     body = response.json()
-    assert body["capabilities"] == {"assignable_roles": ROLES[1:], "can_manage_admins": False}
+    assert body["capabilities"] == {"assignable_roles": PERSONNEL_ASSIGNABLE, "can_manage_admins": False}
     items = {item["id"]: item for item in body["items"]}
     assert body["total"] == 3
     assert items[staff["manager"]]["is_current_user"] is True
-    assert items[staff["manager"]]["capabilities"] == {"can_edit": True, "can_archive": False}
+    assert items[staff["manager"]]["capabilities"] == {"can_edit": False, "can_archive": False}
     assert items[staff["owner"]]["capabilities"] == {"can_edit": False, "can_archive": False}
     assert items[staff["cashier"]]["capabilities"] == {"can_edit": True, "can_archive": True}
     assert "pin_hash" not in response.text
@@ -116,7 +114,8 @@ def test_legacy_actor_without_staff_keeps_existing_access(client, tenant, auth_h
     response = client.get("/api/v1/settings/members", headers=auth_headers)
     assert response.status_code == 200
     assert response.json() == {
-        "items": [], "total": 0,
+        "items": [], "total": 0, "page": 1, "page_size": 50,
+        "cash_registers": [{"id": tenant["register_id"], "branch_id": tenant["branch_id"], "name": "Caja"}],
         "capabilities": {"assignable_roles": ROLES, "can_manage_admins": True},
     }
     with SessionLocal() as db:
@@ -124,7 +123,7 @@ def test_legacy_actor_without_staff_keeps_existing_access(client, tenant, auth_h
             db, AuthContext("legacy-members-manager", "members_manager", tenant["business_id"], None),
             tenant["business_id"],
         )
-        assert capabilities == {"assignable_roles": ROLES[1:], "can_manage_admins": False}
+        assert capabilities == {"assignable_roles": PERSONNEL_ASSIGNABLE, "can_manage_admins": False}
 
 
 @pytest.mark.parametrize("payload", [
@@ -153,7 +152,7 @@ def test_members_manager_cannot_create_grant_or_archive_admin(client, tenant, au
     request_headers = headers(auth_headers, key=f"blocked-{operation}")
     if operation == "create":
         response = client.post("/api/v1/settings/members", headers=request_headers, json={
-            "first_name": "Blocked", "roles": ["owner"], "branch_ids": [tenant["branch_id"]],
+            "first_name": "Blocked", "last_name": "Test", "pin": "0835", "initial_password": "MemberTest#4875", "roles": ["owner"], "branch_ids": [tenant["branch_id"]],
             "email": "blocked@example.test", "email_access": True,
         })
     elif operation == "grant":
@@ -185,7 +184,7 @@ def test_members_manager_cannot_expand_own_access(client, tenant, auth_headers, 
         assert settings_service.staff_branches(db, staff["manager"]) == [tenant["branch_id"]]
 
 
-def test_self_reduction_and_profile_edit_preserve_version_replay_and_audit(client, tenant, auth_headers, staff):
+def test_admin_reduction_and_profile_edit_preserve_version_replay_and_audit(client, tenant, auth_headers, staff):
     with SessionLocal.begin() as db:
         db.add(StaffMemberBranch(staff_member_id=staff["manager"], business_id=tenant["business_id"],
                                  branch_id=staff["second_branch"]))
@@ -194,12 +193,12 @@ def test_self_reduction_and_profile_edit_preserve_version_replay_and_audit(clien
     url = f"/api/v1/settings/members/{staff['manager']}"
     payload = {"first_name": "Updated", "roles": ["members_manager"],
                "branch_ids": [tenant["branch_id"]], "expected_version": 1}
-    updated = client.patch(url, headers=headers(auth_headers, key="self-reduce"), json=payload)
+    updated = client.patch(url, headers=headers(auth_headers, "owner", key="admin-reduce"), json=payload)
     assert updated.status_code == 200
     assert updated.json()["version"] == 2
-    replay = client.patch(url, headers=headers(auth_headers, key="self-reduce"), json=payload)
+    replay = client.patch(url, headers=headers(auth_headers, "owner", key="admin-reduce"), json=payload)
     assert replay.json() == updated.json()
-    stale = client.patch(url, headers=headers(auth_headers, key="stale"), json=payload)
+    stale = client.patch(url, headers=headers(auth_headers, "owner", key="stale"), json=payload)
     assert stale.status_code == 409
     with SessionLocal() as db:
         assert mutations_count(db, AuditEvent) == 1
@@ -212,14 +211,14 @@ def test_self_reduction_and_profile_edit_preserve_version_replay_and_audit(clien
 def test_admins_can_grant_edit_demote_and_archive_other_admins(client, tenant, auth_headers, staff, actor):
     cashier_url = f"/api/v1/settings/members/{staff['cashier']}"
     granted = client.patch(cashier_url, headers=headers(auth_headers, actor, "grant"),
-                           json={"roles": ["owner"], "expected_version": 1})
+                           json={"roles": ["administrator"], "expected_version": 1})
     assert granted.status_code == 200
     edited = client.patch(cashier_url, headers=headers(auth_headers, actor, "edit-admin"),
                           json={"first_name": "Administrator", "expected_version": 2})
     assert edited.status_code == 200
     demoted = client.patch(f"/api/v1/settings/members/{staff['second_owner']}",
                            headers=headers(auth_headers, actor, "demote"),
-                           json={"roles": ["manager"], "expected_version": 1})
+                           json={"roles": ["branch_manager"], "expected_version": 1})
     assert demoted.status_code == 200
     archived = client.request("DELETE", cashier_url, headers=headers(auth_headers, actor, "archive"),
                               json={"expected_version": 3})
@@ -262,7 +261,7 @@ def test_self_archive_is_blocked(client, auth_headers, staff, actor):
     response = client.request("DELETE", f"/api/v1/settings/members/{staff[actor]}",
                               headers=headers(auth_headers, actor, "self-archive"),
                               json={"expected_version": 1})
-    assert response.status_code == 409
+    assert response.status_code == (403 if actor == "manager" else 409)
 
 
 @pytest.mark.parametrize("state", ["demoted", "inactive", "archived"])
@@ -300,7 +299,7 @@ def test_cross_tenant_and_branch_isolation_and_required_key(client, tenant, auth
 
 
 def test_members_manager_can_manage_non_admins_with_idempotent_create(client, tenant, auth_headers, staff):
-    payload = {"first_name": "New staff", "roles": ["manager", "menu_manager"],
+    payload = {"first_name": "New staff", "last_name": "Test", "pin": "0174", "roles": ["sales_analyst", "branch_manager"],
                "branch_ids": [tenant["branch_id"]]}
     request_headers = headers(auth_headers, key="create-non-admin")
     created = client.post("/api/v1/settings/members", headers=request_headers, json=payload)
@@ -371,7 +370,7 @@ def test_concurrent_admin_removals_are_serialized_business_wide(tmp_path, monkey
             try:
                 if operations[index] in {"demote", "revoke_actor"}:
                     settings_api.update_staff_member(target_id,
-                        StaffMemberUpdate(roles=["cashier"], expected_version=1),
+                        StaffMemberUpdate(roles=["kitchen"], expected_version=1),
                         idempotency_key=f"concurrent-{index}", user=user, db=db)
                 else:
                     settings_api.delete_staff_member(target_id, ArchiveRequest(expected_version=1),

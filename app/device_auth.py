@@ -80,7 +80,7 @@ def eligible_member(db, device, member_id):
     if not member or not member.pin_hash:
         raise HTTPException(401, "Miembro o PIN no disponible")
     roles = sorted(db.scalars(select(StaffMemberRole.role).where(StaffMemberRole.staff_member_id == member.id, StaffMemberRole.business_id == device.business_id)))
-    if not roles or "superadmin" in roles:
+    if "superadmin" in roles:
         raise HTTPException(403, "Este miembro no tiene acceso operativo")
     return member, roles
 
@@ -90,7 +90,7 @@ def access_hash(member, roles):
 
 
 def session_user(db, request):
-    from .auth import AuthContext
+    from .auth import AuthContext, staff_access_context
     token = request.cookies.get(DEVICE_COOKIE)
     device = device_for_token(db, token)
     if request.scope["type"] == "websocket":
@@ -103,10 +103,10 @@ def session_user(db, request):
     member, roles = eligible_member(db, device, device.session_staff_id)
     if device.session_access_hash != access_hash(member, roles):
         raise HTTPException(401, "Los permisos cambiaron. Ingresa nuevamente tu PIN")
-    priorities = ["owner", "manager", "members_manager", "menu_manager", "cashier", "waiter", "kitchen", "dispatcher"]
-    role = next(role for role in priorities if role in roles)
+    priorities = ["owner", "administrator", "manager", "members_manager", "branch_manager", "menu_manager", "cashier", "waiter", "kitchen", "sales_analyst", "dispatcher"]
+    role = next((role for role in priorities if role in roles), "staff")
     return AuthContext(member.auth_user_id or f"staff:{member.id}", role, device.business_id, device.branch_id, member.email,
-                       staff_member_id=member.id, device_id=device.id, roles=tuple(roles))
+                       staff_member_id=member.id, device_id=device.id, roles=tuple(roles), **staff_access_context(db, member, roles, device_branch_id=device.branch_id))
 
 
 def set_cookie(response, name, value, expires_at):
