@@ -21,7 +21,9 @@ import zxingcpp
 from app.database import SessionLocal
 from app.errors import CodedHTTPException
 from app.fiscal.artifacts import ArtifactStore
-from app.fiscal.models import FiscalArtifact, FiscalEvent
+from app.fiscal import worker
+from app.fiscal.models import FiscalArtifact, FiscalDocument, FiscalEvent
+from app.fiscal.transport import ProviderError
 from app.fiscal.service import create_document, serialize_document, save_settings
 from app.fiscal.thermal_pdf import render_receipt
 from app.fiscal.thermal_receipts import (sample_receipt, ThermalPreviewInput, thermal_pdf_response,
@@ -224,12 +226,15 @@ def test_preview_reads_only_and_validates_image(tenant, actor):
         ThermalPreviewInput(document_type="01", width=80, logo_data_url="https://invalid/")
 
 
-@pytest.mark.parametrize("environment", ["development", "production"])
-def test_reprint_uses_reserved_name_and_leaves_official_files_intact(tenant, actor, tmp_path, monkeypatch, environment):
-    monkeypatch.setenv("FISCAL_LOCAL_ROOT", str(tmp_path))
-    store = ArtifactStore(tmp_path)
-    with SessionLocal.begin() as db:
+@pytest.fixture
+def accepted_ticket(tenant, actor):
+    def create(db, environment, width=80):
         save_settings(db, actor, settings_body(environment="development"))
+        branch = db.scalar(select(BranchSettings).where(BranchSettings.branch_id == actor.branch_id))
+        if not branch:
+            branch = BranchSettings(branch_id=actor.branch_id, business_id=actor.business_id)
+            db.add(branch)
+        branch.printer_config = {"paper_width_mm": width}
         seller = StaffMember(business_id=actor.business_id, first_name="Jorge", last_name="Pérez")
         order = Order(business_id=actor.business_id, branch_id=actor.branch_id, number="PRUEBA-8", folio=8,
                       status="ready", payment_status="paid", channel="takeaway", source="pos", subtotal=30,
@@ -243,12 +248,23 @@ def test_reprint_uses_reserved_name_and_leaves_official_files_intact(tenant, act
         row, _ = reserve(db, replace(actor, staff_member_id=seller.id), order.id, document_type="01",
                          customer={"document_type": "RUC", "document_number": "20100070970", "name": "Cliente de muestra SAC"})
         row.environment, row.local_status, row.provider_status = environment, "accepted", "ACEPTADO"
+        row.provider_document_id = "documento_sintetico"
         number = f"{row.series}-{row.number:08d}"
         with ZipFile(BytesIO(archived_xml())) as zip_file:
             xml = (zip_file.read("factura.xml").replace(b"F001-00000004", number.encode())
                    .replace(b"2026-11-28", row.snapshot["issued_at"].encode()))
         pdf = embedded_pdf(SAMPLE_CODE.replace("|F001|00000004|", f"|{row.series}|{row.number:08d}|")
                            .replace("2026-11-28", row.snapshot["issued_at"]))
+        return row, seller, xml, pdf
+    return create
+
+
+@pytest.mark.parametrize("environment", ["development", "production"])
+def test_reprint_uses_reserved_name_and_leaves_official_files_intact(accepted_ticket, actor, tmp_path, monkeypatch, environment):
+    monkeypatch.setenv("FISCAL_LOCAL_ROOT", str(tmp_path))
+    store = ArtifactStore(tmp_path)
+    with SessionLocal.begin() as db:
+        row, seller, xml, pdf = accepted_ticket(db, environment)
         for kind, fmt, raw in (("xml", "", xml), ("pdf", "ticket80mm", pdf)):
             if environment == "production":
                 stored = dict(storage_path="postgres", content=raw, sha256=sha256(raw).hexdigest(), byte_size=len(raw))
@@ -282,3 +298,67 @@ def test_reprint_uses_reserved_name_and_leaves_official_files_intact(tenant, act
         assert serialize_document(db, row)["pos_thermal_available"] is False
         with pytest.raises(CodedHTTPException, match="original"):
             thermal_pdf_response(db, row, 80)
+
+
+@pytest.mark.parametrize("width,first_unavailable", [(58, False), (80, False), (80, True)])
+def test_accepted_ticket_prints_before_a4_a5_or_cdr_and_reuses_archives(accepted_ticket, monkeypatch, width, first_unavailable):
+    with SessionLocal.begin() as db:
+        row, _, xml, pdf = accepted_ticket(db, "production", width)
+        document_id, filename = row.id, row.file_name
+    preferred = f"ticket{width}mm"
+    alternate = "ticket80mm" if width == 58 else "ticket58mm"
+    calls, checks = [], []
+    metadata = {"status": "ACEPTADO", "fileName": filename, "xml": "xml"}
+
+    def download(kind, **kwargs):
+        calls.append(kind)
+        return xml if kind == "xml" else b"<CDR/>"
+
+    def get_pdf(provider_id, fmt, name):
+        assert provider_id == "documento_sintetico" and name == filename
+        calls.append(fmt)
+        if fmt == preferred and first_unavailable and "cdr" not in metadata:
+            raise ProviderError("INVALID_PDF_RESPONSE")
+        if fmt == ("A4" if first_unavailable else alternate) and not checks:
+            with SessionLocal() as db:
+                sale = db.get(FiscalDocument, document_id)
+                status = serialize_document(db, sale)
+                assert status["pos_thermal_available"] and status["pos_thermal_width_mm"] == width
+                saved = {(file["kind"], file["format"]) for file in status["artifacts"]}
+                assert saved == {("xml", ""), ("pdf", alternate if first_unavailable else preferred)}
+                for requested in (58, 80):
+                    printed = PdfReader(BytesIO(thermal_pdf_response(db, sale, requested).body)).pages[0].extract_text()
+                    assert "Jorge Pérez" in printed and "apisunat.com/buscar" in printed
+            checks.append(fmt)
+        return pdf
+
+    monkeypatch.setattr(worker, "download_provider_artifact", download)
+    provider = SimpleNamespace(get_by_id=lambda _: metadata, get_pdf=get_pdf)
+    with pytest.raises(ProviderError, match="PROVIDER_ARTIFACT_PENDING"):
+        worker.save_artifacts(SessionLocal, document_id, provider)
+    assert checks and calls == ["xml", preferred, alternate, "A4", "A5"]
+    metadata["cdr"] = "cdr"
+    calls.clear()
+    worker.save_artifacts(SessionLocal, document_id, provider)
+    assert calls == ([preferred, "cdr"] if first_unavailable else ["cdr"])
+    provider.get_by_id = lambda _: pytest.fail("All archives already exist")
+    worker.save_artifacts(SessionLocal, document_id, provider)
+
+
+def test_thermal_download_stops_immediately_for_provider_rate_limit(accepted_ticket, monkeypatch):
+    with SessionLocal.begin() as db:
+        row, _, xml, _ = accepted_ticket(db, "production", 58)
+        document_id, filename = row.id, row.file_name
+    calls = []
+    def rate_limit(provider_id, fmt, name):
+        calls.append(fmt)
+        raise ProviderError("PROVIDER_RATE_LIMIT", retryable=True)
+    metadata = {"status": "ACEPTADO", "fileName": filename, "xml": "xml", "cdr": "cdr"}
+    provider = SimpleNamespace(get_by_id=lambda _: metadata, get_pdf=rate_limit)
+    monkeypatch.setattr(worker, "download_provider_artifact", lambda name, **kwargs: xml)
+    with pytest.raises(ProviderError, match="PROVIDER_RATE_LIMIT"):
+        worker.save_artifacts(SessionLocal, document_id, provider)
+    assert calls == ["ticket58mm"]
+    with SessionLocal() as db:
+        status = serialize_document(db, db.get(FiscalDocument, document_id))
+        assert not status["pos_thermal_available"] and [file["kind"] for file in status["artifacts"]] == ["xml"]

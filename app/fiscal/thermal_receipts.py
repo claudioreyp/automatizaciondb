@@ -71,6 +71,21 @@ def reserved_presentation(db, row):
     return presentation if presentation.get("version") == 1 and presentation.get("seller") else None
 
 
+def reserved_thermal_width(db, row):
+    if row.document_type not in {"01", "03"}:
+        return None
+    # Status polling and archival only need the configured width, not the frozen logo.
+    presentation = FiscalEvent.payload["presentation"]
+    snapshot = db.execute(select(presentation["width"], presentation["version"],
+        presentation["seller"].as_string() != "").where(
+        FiscalEvent.document_id == row.id, FiscalEvent.event == "issuance_reserved").limit(1)).first()
+    if snapshot:
+        width, version, has_seller = snapshot
+        if version == 1 and has_seller and width in (58, 80):
+            return width
+    return None
+
+
 def pdf_response(content, name):
     return Response(content=content, media_type="application/pdf", headers={
         "Content-Disposition": f'inline; filename="{name}"', "Cache-Control": "private, no-store",

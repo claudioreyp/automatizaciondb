@@ -257,20 +257,32 @@ def _apply_state(document, result):
 
 
 def save_artifacts(session_factory, document_id, provider, settings=None):
+    from .thermal_receipts import reserved_thermal_width
     settings = settings or FiscalSettings.from_env()
     store = ArtifactStore(settings.root, settings.max_artifact_bytes)
     with session_factory() as db:
         document = db.get(FiscalDocument, document_id)
         if document is None or document.local_status not in {"accepted", "rejected"} or not document.provider_document_id:
             raise ProviderError("DOCUMENT_NOT_ACCEPTED")
+        accepted_thermal = (document.environment in {"development", "production"}
+                            and document.provider_status == "ACEPTADO" and document.local_status == "accepted")
+        width = reserved_thermal_width(db, document) if accepted_thermal else None
+        existing = set(db.execute(select(FiscalArtifact.kind, FiscalArtifact.format).where(
+            FiscalArtifact.document_id == document_id)).tuples())
         db.expunge(document)
-        existing = {(row.kind, row.format) for row in db.scalars(select(FiscalArtifact).where(FiscalArtifact.document_id == document_id))}
-    if document.environment == "mock":
-        for kind in ("xml", "cdr"):
-            if (kind, "") not in existing:
-                content = f'<simulation kind="{kind}" document="{document.file_name}">SIN VALOR TRIBUTARIO</simulation>'.encode()
-                _store_row(session_factory, store, document, kind, content, "", "application/xml")
-    else:
+
+    files = [("xml", ""), ("cdr", "")]
+    if width:
+        other_width = 58 if width == 80 else 80
+        files = [("xml", ""), ("pdf", f"ticket{width}mm"), ("pdf", f"ticket{other_width}mm"),
+                 ("cdr", ""), ("pdf", "A4"), ("pdf", "A5")]
+    elif document.local_status == "accepted":
+        files.extend(("pdf", fmt) for fmt in ("A4", "A5", "ticket58mm", "ticket80mm"))
+    missing = [file for file in files if file not in existing]
+    if not missing:
+        return
+
+    if document.environment != "mock":
         metadata = provider.get_by_id(document.provider_document_id)
         if metadata.get("fileName") != document.file_name or metadata.get("status") != document.provider_status:
             raise ProviderError("PROVIDER_DOCUMENT_MISMATCH")
@@ -278,19 +290,35 @@ def save_artifacts(session_factory, document_id, provider, settings=None):
         allowed = {"back.apisunat.com", "apisunat.com", "www.apisunat.com", "cdn.apisunat.com"}
         # Additional hosts must be explicitly checked and configured by the server administrator.
         allowed.update(host.strip() for host in os.getenv("FISCAL_ARTIFACT_ALLOWED_HOSTS", "").split(",") if host.strip())
-        for kind in ("xml", "cdr"):
-            if (kind, "") not in existing:
-                if not metadata.get(kind):
-                    raise ProviderError("PROVIDER_ARTIFACT_PENDING", retryable=True)
-                content = download_provider_artifact(metadata[kind], allowed_hosts=allowed, max_bytes=settings.max_artifact_bytes)
-                _store_row(session_factory, store, document, kind, content, "", "application/zip" if content.startswith(b"PK") else "application/xml")
 
-
-    if document.local_status == "accepted":
-        for format in ("A4", "A5", "ticket58mm", "ticket80mm"):
-            if ("pdf", format) not in existing:
-                content = provider.get_pdf(document.provider_document_id, format, document.file_name)
-                _store_row(session_factory, store, document, "pdf", content, format, "application/pdf")
+    incomplete = None
+    for kind, fmt in missing:
+        if kind == "pdf":
+            try:
+                content = provider.get_pdf(document.provider_document_id, fmt, document.file_name)
+            except ProviderError as error:
+                # A print format can fail on its own. Another ticket can verify the same signed XML.
+                # Authentication, rate limits and transport errors still stop the batch immediately.
+                if not width or error.code not in {"INVALID_PDF_RESPONSE", "PROVIDER_REQUEST_REJECTED"}:
+                    raise
+                incomplete = incomplete or error
+                continue
+            media_type = "application/pdf"
+        elif document.environment == "mock":
+            content = f'<simulation kind="{kind}" document="{document.file_name}">SIN VALOR TRIBUTARIO</simulation>'.encode()
+            media_type = "application/xml"
+        else:
+            if not metadata.get(kind):
+                pending = ProviderError("PROVIDER_ARTIFACT_PENDING", retryable=True)
+                if not width:
+                    raise pending
+                incomplete = pending
+                continue
+            content = download_provider_artifact(metadata[kind], allowed_hosts=allowed, max_bytes=settings.max_artifact_bytes)
+            media_type = "application/zip" if content.startswith(b"PK") else "application/xml"
+        _store_row(session_factory, store, document, kind, content, fmt, media_type)
+    if incomplete:
+        raise incomplete
 
 
 def _store_row(session_factory, store, document, kind, content, format, media_type):

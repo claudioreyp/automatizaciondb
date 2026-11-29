@@ -491,11 +491,12 @@ def create_document(db: Session, user: AuthContext, data: DocumentInput, key: st
 
 
 def serialize_document(db: Session, document: FiscalDocument) -> dict:
-    from .thermal_receipts import reserved_presentation
-    artifacts = list(db.scalars(select(FiscalArtifact).where(FiscalArtifact.document_id == document.id)))
-    presentation = reserved_presentation(db, document)
+    from .thermal_receipts import reserved_thermal_width
+    artifacts = db.execute(select(FiscalArtifact.id, FiscalArtifact.kind, FiscalArtifact.format,
+        FiscalArtifact.media_type).where(FiscalArtifact.document_id == document.id)).all()
+    width = reserved_thermal_width(db, document)
     files = {(file.kind, file.format) for file in artifacts}
-    thermal_available = bool(presentation and document.environment in {"development", "production"} and
+    thermal_available = bool(width and document.environment in {"development", "production"} and
         document.local_status == "accepted" and document.provider_status == "ACEPTADO" and ("xml", "") in files
         and files.intersection({("pdf", "ticket58mm"), ("pdf", "ticket80mm")}))
     return {"id": document.id, "order_id": document.order_id, "document_type": document.document_type,
@@ -508,7 +509,7 @@ def serialize_document(db: Session, document: FiscalDocument) -> dict:
                 "media_type": artifact.media_type,
                 "download_url": f"/api/v1/fiscal/documents/{document.id}/artifacts/{artifact.id}"} for artifact in artifacts],
             "snapshot": document.snapshot, "pos_thermal_available": thermal_available,
-            "pos_thermal_width_mm": presentation["width"] if presentation else None}
+            "pos_thermal_width_mm": width}
 
 
 def enqueue_reconcile(db: Session, user: AuthContext, document: FiscalDocument) -> FiscalDocument:
