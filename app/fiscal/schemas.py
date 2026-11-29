@@ -223,6 +223,7 @@ class ArtifactOutput(StrictModel):
 
 
 class DocumentOutput(StrictModel):
+    print_wait_supported: bool = False
     pos_thermal_available: bool = False
     pos_thermal_width_mm: Literal[58, 80] | None = None
     id: str

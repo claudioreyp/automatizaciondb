@@ -508,7 +508,8 @@ def serialize_document(db: Session, document: FiscalDocument) -> dict:
             "artifacts": [{"id": artifact.id, "kind": artifact.kind, "format": artifact.format,
                 "media_type": artifact.media_type,
                 "download_url": f"/api/v1/fiscal/documents/{document.id}/artifacts/{artifact.id}"} for artifact in artifacts],
-            "snapshot": document.snapshot, "pos_thermal_available": thermal_available,
+            "snapshot": document.snapshot, "print_wait_supported": document.environment == "production",
+            "pos_thermal_available": thermal_available,
             "pos_thermal_width_mm": width}
 
 

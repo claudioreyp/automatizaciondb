@@ -1,4 +1,5 @@
 """Fiscal operations for authorized POS staff in an enabled branch."""
+import asyncio
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -14,6 +15,7 @@ from . import service
 from .artifacts import read_artifact, spool_email
 from .config import FiscalSettings
 from .runner import wake_pilot_worker
+from .print_updates import observe_print_updates
 from .models import FiscalArtifact, FiscalDocument, FiscalEvent, FiscalSeries
 from .schemas import (DocumentInput, DocumentOutput, DocumentsOutput, FiscalError, LocalMailOutput,
                       MailInput, PreviewInput, PreviewOutput, SettingsInput, SettingsOutput)
@@ -293,6 +295,48 @@ def documents(order_id: int | None = Query(default=None, gt=0), limit: int = Que
 @router.get("/documents/{document_id}", response_model=DocumentOutput, response_model_exclude_none=True)
 def document(document_id: str, user: AuthContext = Depends(fiscal_sales_user), db: Session = Depends(get_db)):
     return service.serialize_document(db, sales_document(db, user, document_id))
+
+
+_PRINT_WAIT_SECONDS = 2.0
+
+
+@router.get("/documents/{document_id}/wait-for-print", response_model=DocumentOutput, response_model_exclude_none=True)
+async def wait_for_print(document_id: str, response: Response, user: AuthContext = Depends(fiscal_sales_user),
+                         db: Session = Depends(get_db)):
+    """Read the same scoped document when a printable file arrives, or after a short timeout."""
+    response.headers["Cache-Control"] = "no-store"
+
+    def read():
+        try:
+            return document(document_id, user, db)
+        finally:
+            # Authentication and serialization share this session. Return its connection
+            # to the pool before waiting, and start a fresh read after every signal.
+            db.close()
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _PRINT_WAIT_SECONDS
+    # Subscribe before the first read so an archive commit cannot slip between them.
+    with observe_print_updates(document_id) as changed:
+        while True:
+            changed.clear()
+            result = await run_in_threadpool(read)
+            state = result["local_status"]
+            if not result["print_wait_supported"] or state not in {"queued", "sending", "pending", "accepted"}:
+                return result
+            if state == "accepted":
+                has_pdf = any(file["kind"] == "pdf" and file["media_type"] == "application/pdf"
+                              for file in result["artifacts"])
+                if result["pos_thermal_available"] or has_pdf:
+                    return result
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return result
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                # Covers a commit in another instance or during a rolling deployment.
+                return await run_in_threadpool(read)
 
 
 @router.post("/documents/{document_id}/reconcile", status_code=202, response_model=DocumentOutput, response_model_exclude_none=True)
