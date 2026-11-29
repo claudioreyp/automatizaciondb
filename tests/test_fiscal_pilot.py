@@ -14,6 +14,7 @@ from app.errors import CodedHTTPException
 from app.fiscal import api, service, worker
 from app.fiscal.artifacts import read_artifact
 from app.fiscal.config import FiscalSettings, PILOT_RUC
+from app.fiscal.identity import lookup_buyer_ruc
 from app.fiscal.models import FiscalArtifact, FiscalDocument, FiscalJob, FiscalSeries
 from app.fiscal.schemas import DocumentInput
 from app.fiscal.security import production_credentials
@@ -185,19 +186,22 @@ def test_platform_administrator_has_pilot_sales_only_in_selected_scope(pilot, te
         assert client.get("/api/v1/fiscal/sales-profile", headers=other).status_code == 404
 
 
-def test_paused_invoice_previews_paid_delivery_without_reserving_or_sending(pilot, actor, monkeypatch):
+def test_paused_invoice_previews_paid_delivery_without_reserving_or_sending(pilot, actor, monkeypatch, tmp_path):
     settings, sale, _ = pilot
     paused = replace(settings, production_issuance_enabled=False)
     monkeypatch.setattr(FiscalSettings, "from_env", classmethod(lambda cls: paused))
     monkeypatch.delenv("FISCAL_PILOT_PERSONA_TOKEN")
+    monkeypatch.setenv("FISCAL_PADRON_INDEX", str(tmp_path / "absent.db"))
     request = preview_request(sale, document_type="01", customer={
         "document_type": "RUC", "document_number": "20100070970", "name": "Cliente sintético SAC"})
     with SessionLocal.begin() as db:
+        assert lookup_buyer_ruc(db, actor, request.customer.document_number)["status"] == "unavailable"
         for profile in (api.sales_profile(actor, db), api.settings_envelope(db, actor)):
             assert profile["production_preview_enabled"] and not profile["production_enabled"]
         response = api.preview(request, actor, db)
         assert not response["emission_allowed"] and response["issues"][0]["code"] == "FISCAL_PILOT_PAUSED"
         sale_data = response["snapshot"]
+        assert sale_data["customer"]["name"] == "Cliente sintético SAC"
         assert sale_data["series"] == "F001" and sale_data["total"] == "23.00"
         assert (sale_data["taxable_base"], sale_data["tax_amount"]) == ("19.49", "3.51")
         delivery = sale_data["items"][-1]

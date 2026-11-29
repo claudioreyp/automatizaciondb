@@ -16,7 +16,7 @@ from .schemas import (DocumentInput, DocumentOutput, DocumentsOutput, FiscalErro
                       MailInput, PreviewInput, PreviewOutput, SettingsInput, SettingsOutput)
 from .security import CredentialVault, production_credentials
 from .transport import ApiSunatClient, ProviderError
-from .identity import IdentityInput, IdentityOutput, limit_lookups, lookup_dni
+from .identity import IdentityInput, IdentityOutput, limit_lookups, lookup_buyer_ruc, lookup_dni
 from .padron import lookup_ruc
 from .pilot_owner import router as first_access_router
 from .sales_access import (SalesGrantInput, can_manage_fiscal, can_sell, list_grants,
@@ -83,6 +83,8 @@ def identity_lookup(body: IdentityInput, response: Response,
         service.scoped_order(db, user, body.order_id)
     limit_lookups(user)
     if body.document_type == "RUC":
+        if body.usage == "buyer":
+            return lookup_buyer_ruc(db, user, body.document_number)
         return lookup_ruc(body.document_number)
     return lookup_dni(db, user, body.document_number)
 

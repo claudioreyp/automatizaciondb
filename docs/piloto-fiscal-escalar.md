@@ -2,6 +2,8 @@
 
 El piloto cubre boletas y facturas al contado en PEN para el RUC 20615906523, en RMT. La empresa y sucursal se seleccionan en el servidor. El encargado ingresa con dispositivo y PIN. Desde el pedido pagado, revisa el tipo de comprobante, los datos del comprador, los impuestos y el total antes de confirmar.
 
+Al completar el RUC del comprador, el POS busca la razón social en el padrón SUNAT instalado. Si falta el padrón o el RUC no figura, la API del piloto consulta APISUNAT y devuelve el nombre disponible. La consulta funciona también con la emisión pausada. Ante una coincidencia ambigua o si el proveedor no responde, el cajero puede ingresar la razón social verificada del comprador. [Consulta en el widget del proveedor](https://github.com/APISUNAT/apisunat-widget/blob/091682920e2a14b62bd7fa951cb56582e13a671c/src/lib/api/documents.api.ts#L41-L55)
+
 ## Primer acceso al POS del piloto
 
 Para que el primer titular elija su PIN en el POS, el encargado autorizado abre la consola privada interactiva de la API del piloto. Con la emisión pausada, ejecuta `python -m scripts.bootstrap_pilot_owner --enlace-pos` y entrega el enlace directamente al titular por un canal privado. El enlace dura diez minutos. El titular abre el enlace en el navegador que usará para el POS, introduce sus nombres, apellidos y PIN de cuatro dígitos, y continúa a **Activar acceso por PIN** para vincular su dispositivo. Después entra con el PIN que eligió. El comando requiere que el piloto esté disponible para un primer acceso. Si ya tiene titular, dispositivo activo o invitación pendiente, el encargado revisa el acceso existente.
