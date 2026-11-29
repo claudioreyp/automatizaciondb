@@ -54,7 +54,7 @@ def test_endpoint_wakes_after_successful_commit_only(pilot, actor, monkeypatch):
         assert set(observations) == {1}
 
 
-@pytest.mark.parametrize("accept_at", [15, None])
+@pytest.mark.parametrize("accept_at", [15, sum(worker._PILOT_PENDING_DELAYS) + 300, None])
 def test_pilot_checks_at_persisted_deadline_then_backs_off_without_resending(
         pilot, actor, monkeypatch, accept_at):
     settings, sale, _ = pilot
@@ -85,8 +85,12 @@ def test_pilot_checks_at_persisted_deadline_then_backs_off_without_resending(
                                artifacts_only=False, on_next_due=next_due, on_artifacts_queued=archives_ready)
 
     assert cycle()  # committed send
+    if accept_at is not None and accept_at > 20:
+        with SessionLocal.begin() as db:
+            # A recovery read with a known provider ID resumes the same status polling.
+            db.scalar(select(FiscalJob)).kind = "reconcile"
     assert cycle()  # immediately check the returned documentId
-    for delay in worker._PILOT_PENDING_DELAYS:
+    for delay in (*worker._PILOT_PENDING_DELAYS, 300):
         due = []
         assert not cycle(due.append)
         assert due == [delay]
@@ -103,8 +107,9 @@ def test_pilot_checks_at_persisted_deadline_then_backs_off_without_resending(
             assert archive_notifications == ["artifacts"]
             assert db.get(FiscalDocument, document_id).local_status == "accepted"
         else:
-            assert elapsed >= 120 and polls[-1] - polls[-2] == 60
-            assert job.status == "manual_review" and job.last_error_code == "PENDING_REVIEW_REQUIRED"
+            assert elapsed > 1200 and polls[-1] - polls[-2] == 300
+            assert job.kind == "poll" and job.status == "queued"
+            assert db.get(FiscalDocument, document_id).local_status == "pending"
 
 
 @pytest.mark.parametrize("header", ["18", "date", None])

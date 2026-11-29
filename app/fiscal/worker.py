@@ -12,7 +12,7 @@ from .transport import ApiSunatClient, MockApiSunatClient, ProviderError
 from .artifacts import ArtifactStore, download_provider_artifact
 
 # Seconds after a successful PENDIENTE read. Only the read is repeated, never sendBill.
-_PILOT_PENDING_DELAYS = (1,) * 20 + (2, 4, 8, 16, 32, 60)
+_PILOT_PENDING_DELAYS = (1,) * 20 + (2, 4, 8, 16, 32, 60) + (120,) * 5 + (300,)
 
 
 def _now():
@@ -260,14 +260,19 @@ def run_once(session_factory, provider_factory=None, settings=None, *, artifacts
             _apply_state(current, result)
             _event(db, current, "provider_status", {"status": current.provider_status})
             if current.provider_status == "PENDIENTE":
-                pilot_poll = bool(settings.production_scope and kind == "poll")
-                limit = len(_PILOT_PENDING_DELAYS) + 1 if pilot_poll else settings.max_attempts
-                if job.attempts >= limit:
+                pilot_poll = bool(settings.production_scope and current.provider_document_id)
+                if not pilot_poll and job.attempts >= settings.max_attempts:
                     job.status = "manual_review"
                     job.last_error_code = "PENDING_REVIEW_REQUIRED"
                 else:
-                    delay = (_PILOT_PENDING_DELAYS[job.attempts - 1] if pilot_poll
-                             else retry_delay(job.attempts, random_value=random.random()))
+                    # A successful read of PENDIENTE can resolve much later. Keep checking
+                    # the same ID at the slowest interval until the provider has a result.
+                    if pilot_poll:
+                        job.kind = "poll"
+                        step = min(job.attempts, len(_PILOT_PENDING_DELAYS)) - 1
+                        delay = _PILOT_PENDING_DELAYS[step]
+                    else:
+                        delay = retry_delay(job.attempts, random_value=random.random())
                     job.status, job.available_at = "queued", _now() + timedelta(seconds=delay)
             elif current.provider_status in {"ACEPTADO", "RECHAZADO"}:
                 job.kind, job.status, job.attempts, job.available_at = "artifacts", "queued", 0, _now()
