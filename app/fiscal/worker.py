@@ -23,7 +23,7 @@ def _event(db, document, event, payload=None):
     db.add(FiscalEvent(document_id=document.id, event=event, payload=sanitize(payload or {})))
 
 
-def _provider(document, settings, *, issuer=None):
+def _provider(document, settings, *, issuer=None, http_client=None):
     if settings.production_scope or document.environment == "production":
         if (not settings.matches_issuer(issuer) or document.environment != "production"
                 or not settings.allows_scope(document.business_id, document.branch_id)
@@ -33,7 +33,7 @@ def _provider(document, settings, *, issuer=None):
             credentials = issuer_credentials(issuer)
         except ValueError:
             raise ProviderError("FISCAL_CREDENTIAL_UNAVAILABLE", not_sent=True) from None
-        return ApiSunatClient(credentials, settings=settings)
+        return ApiSunatClient(credentials, settings=settings, client=http_client)
     if document.environment == "mock":
         return MockApiSunatClient(document.snapshot, document.file_name)
     if document.environment != "development":
@@ -134,7 +134,7 @@ def claim_job(session_factory, settings: FiscalSettings, *, artifacts_only=None,
 
 
 def run_once(session_factory, provider_factory=None, settings=None, *, artifacts_only=None,
-             on_next_due=None, on_artifacts_queued=None):
+             on_next_due=None, on_artifacts_queued=None, http_client=None):
     settings = settings or FiscalSettings.from_env()
     claim = claim_job(session_factory, settings, artifacts_only=artifacts_only, on_next_due=on_next_due)
     if claim is None:
@@ -149,7 +149,8 @@ def run_once(session_factory, provider_factory=None, settings=None, *, artifacts
         db.expunge(document)
     result, error = None, None
     try:
-        provider = provider_factory(document) if provider_factory else _provider(document, settings, issuer=issuer)
+        provider = provider_factory(document) if provider_factory else _provider(
+            document, settings, issuer=issuer, http_client=http_client)
         if kind == "send":
             body = _body(document)
             with session_factory.begin() as db:

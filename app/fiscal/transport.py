@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPException, HTTPSConnection
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import re
 import textwrap
 from typing import Any
@@ -16,6 +17,18 @@ from .security import ProviderCredentials, sanitize
 BASE_URL = "https://back.apisunat.com"
 PROVIDER_STATES = {"PENDIENTE", "ACEPTADO", "RECHAZADO", "EXCEPCION"}
 PDF_FORMATS = {"A4", "A5", "ticket58mm", "ticket80mm"}
+
+
+class _RejectProviderCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+
+def pilot_http_client() -> httpx.Client:
+    """Keep only TLS connections between pilot jobs. Credentials belong to each request."""
+    return httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False, trust_env=False,
+                        limits=httpx.Limits(max_connections=2, max_keepalive_connections=2, keepalive_expiry=15),
+                        cookies=CookieJar(policy=_RejectProviderCookies()))
 
 
 class ProviderError(Exception):

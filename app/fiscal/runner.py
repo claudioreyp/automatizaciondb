@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from threading import Event, Thread
 
 from .config import FiscalSettings
+from .transport import pilot_http_client
 from .worker import run_once
 
 
@@ -18,6 +19,16 @@ def wake_pilot_worker():
 
 def _poll(session_factory, settings, stop, ready, *, artifacts, archives_ready):
     while not stop.is_set():
+        try:
+            with pilot_http_client() as http_client:
+                _process_queue(session_factory, settings, stop, ready, artifacts, archives_ready, http_client)
+        except Exception:
+            logger.error("FISCAL_WORKER_CLIENT_FAILED")
+            stop.wait(10)
+
+
+def _process_queue(session_factory, settings, stop, ready, artifacts, archives_ready, http_client):
+    while not stop.is_set():
         # Clear before inspecting the database so a commit during the scan wakes wait().
         ready.clear()
         if stop.is_set():
@@ -30,7 +41,8 @@ def _poll(session_factory, settings, stop, ready, *, artifacts, archives_ready):
 
         try:
             worked = run_once(session_factory, settings=settings, artifacts_only=artifacts,
-                              on_next_due=next_due, on_artifacts_queued=archives_ready.set)
+                              on_next_due=next_due, on_artifacts_queued=archives_ready.set,
+                              http_client=http_client)
         except Exception:
             # Driver exceptions can contain SQL parameters, including fiscal identities.
             logger.error("FISCAL_WORKER_CYCLE_FAILED")
