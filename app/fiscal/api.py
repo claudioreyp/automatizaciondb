@@ -99,7 +99,8 @@ def sales_profile(user: AuthContext = Depends(fiscal_sales_user), db: Session = 
     settings = FiscalSettings.from_env()
     if settings.production_scope and not settings.matches_issuer(issuer):
         issuer = None
-    return {"configured": bool(issuer), "production_enabled": pilot_ready(settings, issuer), "issuer": {
+    return {"configured": bool(issuer), "production_enabled": pilot_ready(settings, issuer),
+            "production_preview_enabled": settings.matches_issuer(issuer), "issuer": {
         "environment": issuer.environment, "tax_regime": issuer.tax_regime, "verified_at": issuer.verified_at
     } if issuer else None}
 
@@ -167,6 +168,7 @@ def settings_envelope(db, user):
         else:
             result.update(configured=False, issuer=None)
         result["production_enabled"] = pilot_ready(configuration, issuer)
+        result["production_preview_enabled"] = configuration.matches_issuer(issuer)
         result["credential_status"] = {"configured": configured, "environment": "production"}
         return result
     result["credential_status"] = CredentialVault(configuration.root, configuration.key_file).metadata(

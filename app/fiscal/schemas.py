@@ -159,6 +159,7 @@ class SettingsOutput(StrictModel):
     configured: bool
     issuer: IssuerOutput | None
     production_enabled: bool = False
+    production_preview_enabled: bool = False
     first_production_accepted_at: str | None = None
     credential_status: CredentialStatus
 

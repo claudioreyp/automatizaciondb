@@ -42,7 +42,7 @@ class FiscalSettings:
             try:
                 database = make_url(os.environ["DATABASE_URL"])
                 scope = (int(os.environ["FISCAL_PILOT_BUSINESS_ID"]), int(os.environ["FISCAL_PILOT_BRANCH_ID"]))
-                if min(scope) < 1 or not database.drivername.startswith("postgresql"):
+                if min(scope) < 1 or (database.get_backend_name() != "postgresql" and database.drivername != "postgres"):
                     raise ValueError()
             except (ArgumentError, KeyError, ValueError):
                 raise ValueError("FISCAL_PILOT_INVALID_CONFIGURATION") from None

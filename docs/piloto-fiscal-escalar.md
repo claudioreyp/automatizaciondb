@@ -4,13 +4,24 @@ El piloto cubre boletas y facturas al contado en PEN para el RUC 20615906523, en
 
 ## Alta del emisor
 
+### Instalación aislada
+
+El proyecto web del piloto es `escalar-fiscal-piloto` en Vercel. En la rama `codex/piloto-fiscal-aislado`, el archivo de Blueprint de Render para esta instalación es **render.piloto.yaml**. Su vista previa debe mostrar exactamente dos recursos nuevos, `escalar-fiscal-piloto-api` y `escalar-fiscal-piloto-db`. Elegir el proyecto independiente y comprobar los nombres y el presupuesto antes de aplicar.
+
+Render proporciona a la API la conexión interna a su propia base. El comando de despliegue comprueba el nombre y usuario de PostgreSQL antes de migrar. Sobre una base vacía crea solo el negocio Escalar y la sucursal del piloto. En despliegues posteriores verifica ambos y conserva sus datos. La instalación nace con emisión pausada, sin credenciales de APISUNAT, ni series, pedidos o pagos de ejemplo.
+
+En el despliegue completo, el navegador usa `/api/v1` en el dominio del piloto. El proxy debe apuntar al servicio independiente. Comprobar una sesión de dispositivo después de recargar y revisar desde el pedido que la vista previa muestra el envío y coincide con el total cobrado. Hasta que se complete el alta, la página pública de preparación solo muestra una simulación.
+
+### Vinculación fiscal
+
 1. Cotejar el RUC, razón social, domicilio, ubigeo y régimen en la ficha RUC y la empresa **de producción** de APISUNAT. El titular debe haber completado el alta en el portal y tener desactivado Nuevo RUS para este piloto. APISUNAT documenta la carga del certificado, el usuario secundario y las credenciales de GRE en su portal. La API pública documenta el envío de comprobantes y la consulta de numeración. [Guía del proveedor](https://docs.apisunat.com/otras-guias/pase-a-produccion) · [API de emisión](https://docs.apisunat.com/api-rest/personas)
 2. Confirmar el negocio y la sucursal en la instalación productiva. Reservar una serie exclusiva por tipo y cotejar el último correlativo de cada una con los registros del emisor. Registrar las referencias de la verificación. Usar cero solo para una serie confirmada como nueva.
 3. Generar una credencial de reemplazo de producción en la empresa correcta y guardarla en los secretos del servidor. Identificar sus otros consumidores antes de retirar la credencial anterior. Las credenciales del proveedor, del certificado y de SOL nunca se introducen en el POS.
 4. En Render configurar `FISCAL_PILOT_ENABLED=true`, `FISCAL_PILOT_ISSUANCE_ENABLED=false`, `FISCAL_PILOT_BUSINESS_ID`, `FISCAL_PILOT_BRANCH_ID`, `FISCAL_PILOT_PERSONA_ID` y `FISCAL_PILOT_PERSONA_TOKEN`. La aplicación comprueba el entorno de producción y exige PostgreSQL. El modo de pruebas local debe estar desactivado.
 5. Preparar un JSON privado con los campos de `Enrollment` en `scripts/enroll_fiscal_pilot.py`. Para ver el esquema, ejecutar `python -c "from scripts.enroll_fiscal_pilot import Enrollment; import json; print(json.dumps(Enrollment.model_json_schema(), indent=2))"`. El perfil contiene los datos verificados, los impuestos de las operaciones cubiertas y las dos series. El campo `reviewed_last_numbers` asocia cada serie con su último correlativo confirmado. El JSON no contiene contraseñas ni tokens.
 6. Ejecutar desde el servidor `python -m scripts.enroll_fiscal_pilot perfil.json` para comprobar ámbito y numeración mediante `lastDocument`. Con esos datos confirmados, repetir con `--apply` para guardar emisor, revisión y series en una transacción. El operador queda en la revisión tributaria. Una discrepancia exige conciliarla antes de continuar.
-7. En Ajustes → SUNAT, comprobar la conexión. Conceder el permiso de emisión al cajero correspondiente. Después de verificar los datos, los correlativos y la credencial de reemplazo, activar `FISCAL_PILOT_ISSUANCE_ENABLED=true`. La primera emisión corresponde a una venta real elegida y confirmada por el encargado.
+7. En Ajustes → SUNAT, comprobar la conexión y conceder el permiso fiscal al cajero correspondiente. Mantener la emisión pausada durante la revisión de la primera venta real. En el pedido totalmente cobrado, con delivery final, abrir la vista previa y revisar el RUC del cliente, los productos, el servicio de entrega, la base, el IGV y el total. Se puede volver a abrir esta vista sin consumir un correlativo.
+8. Antes de activar `FISCAL_PILOT_ISSUANCE_ENABLED=true`, comprobar los trabajos pendientes, las series exclusivas y la credencial de reemplazo. Esperar la aprobación expresa del encargado sobre la venta revisada. Una vez habilitado el envío, volver a abrir la vista previa y confirmar el comprobante desde ese pedido.
 
 ## Seguimiento y archivos
 

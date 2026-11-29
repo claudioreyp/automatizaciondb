@@ -10,7 +10,8 @@ from app.errors import CodedHTTPException
 from app.fiscal import api, service, worker
 from app.fiscal.artifacts import read_artifact
 from app.fiscal.config import FiscalSettings, PILOT_RUC
-from app.fiscal.models import FiscalArtifact, FiscalDocument, FiscalJob
+from app.fiscal.models import FiscalArtifact, FiscalDocument, FiscalJob, FiscalSeries
+from app.fiscal.schemas import DocumentInput
 from app.fiscal.security import production_credentials
 from app.fiscal.transport import ApiSunatClient, BillSubmission, ProviderError
 from test_fiscal_core import actor, add_sale, preview_request, reserve, settings_body
@@ -33,7 +34,8 @@ def pilot(actor, tenant, monkeypatch):
     return settings, order_id, configuration
 
 
-def test_pilot_configuration_requires_production_environment_and_a_valid_database(monkeypatch):
+@pytest.mark.parametrize("database_scheme", ["postgres", "postgresql", "postgresql+psycopg2"])
+def test_pilot_configuration_requires_production_environment_and_a_valid_database(monkeypatch, database_scheme):
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("FISCAL_PILOT_ENABLED", "true")
     monkeypatch.delenv("FISCAL_LOCAL_ENABLED", raising=False)
@@ -42,7 +44,7 @@ def test_pilot_configuration_requires_production_environment_and_a_valid_databas
     monkeypatch.setenv("DATABASE_URL", "not-a-url")
     with pytest.raises(ValueError, match="INVALID_CONFIGURATION"):
         FiscalSettings.from_env()
-    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg2://synthetic@127.0.0.1:1/offline")
+    monkeypatch.setenv("DATABASE_URL", f"{database_scheme}://synthetic@127.0.0.1:1/offline")
     monkeypatch.delenv("FISCAL_PILOT_ISSUANCE_ENABLED", raising=False)
     assert FiscalSettings.from_env().production_scope == (1, 2)
     assert not FiscalSettings.from_env().production_issuance_enabled
@@ -66,8 +68,36 @@ def test_pilot_user_cannot_edit_issuer_or_add_notes(pilot, actor):
         assert api.sales_profile(actor, db)["production_enabled"]
         issuer = service.issuer_for(db, actor)
         issuer.tax_regime = "NRUS"
-        assert not api.sales_profile(actor, db)["configured"]
+        profile = api.sales_profile(actor, db)
+        assert not profile["configured"] and not profile["production_preview_enabled"]
         assert not db.scalar(select(FiscalJob.id))
+
+
+def test_paused_invoice_previews_paid_delivery_without_reserving_or_sending(pilot, actor, monkeypatch):
+    settings, sale, _ = pilot
+    paused = replace(settings, production_issuance_enabled=False)
+    monkeypatch.setattr(FiscalSettings, "from_env", classmethod(lambda cls: paused))
+    monkeypatch.delenv("FISCAL_PILOT_PERSONA_TOKEN")
+    request = preview_request(sale, document_type="01", customer={
+        "document_type": "RUC", "document_number": "20100070970", "name": "Cliente sintético SAC"})
+    with SessionLocal.begin() as db:
+        for profile in (api.sales_profile(actor, db), api.settings_envelope(db, actor)):
+            assert profile["production_preview_enabled"] and not profile["production_enabled"]
+        response = api.preview(request, actor, db)
+        assert not response["emission_allowed"] and response["issues"][0]["code"] == "FISCAL_PILOT_PAUSED"
+        sale_data = response["snapshot"]
+        assert sale_data["series"] == "F001" and sale_data["total"] == "23.00"
+        assert (sale_data["taxable_base"], sale_data["tax_amount"]) == ("19.49", "3.51")
+        delivery = sale_data["items"][-1]
+        assert (delivery["description"], delivery["net_amount"], delivery["tax_amount"], delivery["total"]) == (
+            "Servicio de entrega", "4.24", "0.76", "5.00")
+        intent = DocumentInput.model_validate(request.model_dump() | {"preview_hash": response["preview_hash"]})
+        with pytest.raises(CodedHTTPException) as error:
+            service.create_document(db, actor, intent, "paused-invoice")
+        assert error.value.status_code == 409 and error.value.code == "FISCAL_PILOT_PAUSED"
+        assert list(db.scalars(select(FiscalSeries.last_number))) == [0, 0]
+        assert not db.scalar(select(FiscalDocument.id)) and not db.scalar(select(FiscalJob.id))
+    assert not worker.run_once(SessionLocal, settings=paused)
 
 
 @pytest.mark.parametrize(("kind", "buyer", "terminal"), [
@@ -83,6 +113,9 @@ def test_pilot_reserves_once_pauses_new_sends_and_archives_bytes(pilot, actor, m
         assert service.create_document(db, actor, intent, "fiscal-once").id == doc_id
     paused = replace(settings, production_issuance_enabled=False)
     assert not worker.run_once(SessionLocal, settings=paused)
+    with SessionLocal() as db:
+        pending = db.scalar(select(FiscalJob).where(FiscalJob.document_id == doc_id))
+        assert (pending.kind, pending.status, pending.attempts) == ("send", "queued", 0)
     assert not worker.run_once(SessionLocal, settings=replace(settings, production_scope=(10, 20)))
     assert not worker.run_once(SessionLocal, settings=FiscalSettings(enabled=True))
 
@@ -132,3 +165,5 @@ def test_no_send_to_a_mismatched_provider_or_while_paused(pilot, difference):
         with pytest.raises(ProviderError):
             provider.send_bill(f"{ruc}-03-B001-00000001", {"synthetic": True}, contract_verified=True)
     assert "/personas/v1/sendBill" not in requests
+    if difference == "paused":
+        assert requests == []

@@ -1,0 +1,58 @@
+services:
+  - type: web
+    name: escalar-fiscal-piloto-api
+    runtime: python
+    branch: codex/piloto-fiscal-aislado
+    region: oregon
+    plan: 0.5c-512mb
+    numInstances: 1
+    autoDeployTrigger: "off"
+    buildCommand: pip install -r requirements.txt
+    preDeployCommand: python -m scripts.isolated_pilot migrate
+    startCommand: python -m scripts.isolated_pilot serve
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: ESCALAR_ENV_FILE_DISABLED
+        value: "true"
+      - key: PYTHON_VERSION
+        value: 3.12.4
+      - key: AUTO_CREATE_SCHEMA
+        value: "false"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: escalar-fiscal-piloto-db
+          property: connectionString
+      - key: DEVICE_AUTH_SECRET
+        generateValue: true
+      - key: AUTH_ADMIN_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://escalar-fiscal-piloto.vercel.app
+      - key: POS_PUBLIC_BASE_URL
+        value: https://escalar-fiscal-piloto.vercel.app
+      - key: PUBLIC_API_BASE_URL
+        value: https://escalar-fiscal-piloto.vercel.app/api/v1
+      - key: INVITE_REDIRECT_URL
+        value: https://escalar-fiscal-piloto.vercel.app/invitacion
+      - key: FISCAL_LOCAL_ENABLED
+        value: "false"
+      - key: FISCAL_PILOT_ENABLED
+        value: "true"
+      - key: FISCAL_PILOT_ISSUANCE_ENABLED
+        value: "false"
+      - key: FISCAL_PILOT_BUSINESS_ID
+        value: "1"
+      - key: FISCAL_PILOT_BRANCH_ID
+        value: "1"
+
+databases:
+  - name: escalar-fiscal-piloto-db
+    databaseName: escalar_fiscal_piloto
+    user: escalar_fiscal_piloto
+    plan: 0.1c-256mb
+    region: oregon
+    postgresMajorVersion: "16"
+    diskSizeGB: 1
+    ipAllowList: []

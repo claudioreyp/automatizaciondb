@@ -374,15 +374,18 @@ def prepare_preview(db: Session, user: AuthContext, data: PreviewInput, *, lock=
     if not issuer or not issuer.verified_at:
         fail("ISSUER_NOT_CONFIGURED", "Configura y confirma los datos fiscales de esta sucursal", 422)
     settings = FiscalSettings.from_env()
+    issues = []
     if issuer.environment == "production" or settings.production_scope:
         if not settings.matches_issuer(issuer):
             fail("FISCAL_PILOT_SCOPE_MISMATCH", "El emisor no corresponde al piloto.", 403)
         if not settings.production_issuance_enabled:
-            fail("FISCAL_PILOT_PAUSED", "La emisión de nuevos comprobantes está pausada.", 409)
-        try:
-            production_credentials(issuer.provider_persona_id)
-        except ValueError:
-            fail("FISCAL_PRODUCTION_CREDENTIAL_REQUIRED", "Verifica la conexión de este emisor.", 409)
+            issues.append({"code": "FISCAL_PILOT_PAUSED",
+                           "message": "Puedes revisar los importes. La emisión del piloto está pausada."})
+        else:
+            try:
+                production_credentials(issuer.provider_persona_id)
+            except ValueError:
+                fail("FISCAL_PRODUCTION_CREDENTIAL_REQUIRED", "Verifica la conexión de este emisor.", 409)
         if data.document_type == "03" and not data.customer.document_number:
             fail("FISCAL_PILOT_BUYER_REQUIRED", "Ingresa el documento del cliente para la boleta del piloto.", 422)
     elif issuer.environment not in {"mock", "development"}:
@@ -408,7 +411,6 @@ def prepare_preview(db: Session, user: AuthContext, data: PreviewInput, *, lock=
     snapshot["series_id"] = candidates[0].id
     snapshot["series"] = candidates[0].series
     snapshot["environment"] = issuer.environment
-    issues = []
     try:
         ensure_provider_contract(snapshot)
     except CodedHTTPException as error:
@@ -453,7 +455,7 @@ def create_document(db: Session, user: AuthContext, data: DocumentInput, key: st
     preview = prepare_preview(db, user, data, lock=True)
     if not preview["emission_allowed"]:
         issue = preview["issues"][0]
-        fail(issue["code"], issue["message"], 422)
+        fail(issue["code"], issue["message"], 409 if issue["code"] == "FISCAL_PILOT_PAUSED" else 422)
     if preview["preview_hash"] != data.preview_hash:
         fail("PREVIEW_EXPIRED", "Los datos fiscales cambiaron; revisa una nueva vista previa")
     snapshot = preview["snapshot"]
