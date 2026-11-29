@@ -31,7 +31,10 @@ def test_additive_agent_migration_preserves_existing_primary_and_device(tmp_path
             tables = sa.inspect(db).get_table_names()
         command.upgrade(config, "head")
         with engine.connect() as db:
-            assert sa.inspect(db).get_table_names() == tables
+            fiscal_tables = {"fiscal_issuers", "fiscal_series", "fiscal_tax_profiles", "fiscal_documents",
+                            "fiscal_events", "fiscal_jobs", "fiscal_concepts", "fiscal_artifacts",
+                            "fiscal_attempts", "fiscal_sales_grants"}
+            assert set(sa.inspect(db).get_table_names()) == set(tables) | fiscal_tables
             gallery = json.loads(db.scalar(sa.text("SELECT agent_menu_images FROM branches")))
             assert gallery == [{"id": "legacy", "path": "existing-menu.png"}]
             assert db.scalar(sa.text("SELECT credential_expires_at FROM paired_devices")) is None
