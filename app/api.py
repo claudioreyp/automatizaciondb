@@ -61,6 +61,7 @@ from .cash_service import (
     order_refunds,
     reconciliation_expressions,
     close_cash_cut,
+    cut_history_creators,
     cut_history_item,
     cut_preview,
     lock_cash_register,
@@ -5101,6 +5102,9 @@ async def create_payment_endpoint(
     return result
 
 
+require_table_collection = require_roles("superadmin", "owner", "manager", "cashier")
+
+
 @api.post("/orders/{order_id}/table-checkout/start", tags=["tables"])
 async def start_table_checkout_endpoint(
     order_id: int,
@@ -5115,13 +5119,16 @@ async def start_table_checkout_endpoint(
         raise HTTPException(status_code=422, detail="Idempotency-Key is required")
     order = scoped_order_for_user(db, user, order_id, for_update=True)
     register_id = getattr(payload, "register_id", None)
-    checkout_register(db, user, order, register_id)
+    defer_register = getattr(payload, "defer_register", False)
+    if defer_register:
+        require_table_collection(user)
+    checkout_register(db, user, order, register_id, allow_deferred=defer_register)
     scope = f"table-checkout-start:{order.id}"
     existing = get_idempotent_response(db, scope, idempotency_key, order.business_id)
     if existing:
         return existing
     assert_version(order.version, payload.expected_version)
-    start_table_checkout(db, user, order, register_id=register_id)
+    start_table_checkout(db, user, order, register_id=register_id, defer_register=defer_register)
     db.flush()
     result = {"order": serialize_pos_order(order)}
     save_idempotent_response(db, scope, idempotency_key, order.business_id, result)
@@ -5166,19 +5173,17 @@ async def pay_table_checkout_endpoint(
     order_id: int,
     payload: TableCheckoutPayment,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    user: AuthContext = Depends(
-        require_roles("superadmin", "owner", "manager", "cashier")
-    ),
+    user: AuthContext = Depends(require_table_collection),
     db: Session = Depends(get_db),
 ):
     if not idempotency_key:
         raise HTTPException(status_code=422, detail="Idempotency-Key is required")
     order = scoped_order_for_user(db, user, order_id, for_update=True)
-    if user.cash_register_ids is not None or order.checkout_register_id is not None:
+    if not payload.payments:
+        checkout_register(db, user, order, order.checkout_register_id, allow_deferred=True)
+    elif user.cash_register_ids is not None or order.checkout_register_id is not None:
         for payment in payload.payments:
             payment_register_scope(db, user, order, payment.cash_session_id, payment.register_id)
-        if not payload.payments:
-            checkout_register(db, user, order, order.checkout_register_id)
     scope = f"table-checkout-pay:{order.id}"
     existing = get_idempotent_response(db, scope, idempotency_key, order.business_id)
     if existing:
@@ -5982,6 +5987,9 @@ def list_cash_cuts(
     date_from: date | None = None,
     date_to: date | None = None,
     register_id: int | None = None,
+    cut_id: Annotated[int | None, Query(gt=0)] = None,
+    created_by: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
+    include_creators: bool = False,
     result: str | None = None,
     reconciliation_status: str | None = None,
     has_discrepancy: bool | None = None,
@@ -6013,10 +6021,17 @@ def list_cash_cuts(
             CashSession.business_id == branch.business_id,
             CashSession.branch_id == branch.id,
             CashSession.status == "closed",
+            CashRegister.business_id == branch.business_id,
+            CashRegister.branch_id == branch.id,
         )
     )
     if user.cash_register_ids is not None:
         statement = statement.where(CashSession.register_id.in_(user.cash_register_ids))
+    authorized_cuts = statement
+    if cut_id is not None:
+        statement = statement.where(CashSession.id == cut_id)
+    if created_by is not None:
+        statement = statement.where(CashSession.closed_by == created_by)
     lima = ZoneInfo("America/Lima")
     if date_from:
         start = datetime.combine(date_from, time.min, tzinfo=lima).astimezone(timezone.utc)
@@ -6050,7 +6065,7 @@ def list_cash_cuts(
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
-    return {
+    page_data = {
         "items": [
             cut_history_item(db, session, register)
             for session, register in rows
@@ -6060,6 +6075,17 @@ def list_cash_cuts(
         "page_size": page_size,
         "pages": (total + page_size - 1) // page_size,
     }
+    if include_creators:
+        page_data["creators"] = cut_history_creators(db, authorized_cuts, branch)
+        historical_registers = (
+            authorized_cuts.with_only_columns(CashSession.register_id, CashRegister.name)
+            .distinct().order_by(CashRegister.name, CashSession.register_id)
+        )
+        page_data["registers"] = [
+            {"id": register_id, "name": name}
+            for register_id, name in db.execute(historical_registers)
+        ]
+    return page_data
 
 
 @api.get("/cash/cuts/{cut_id}", tags=["cash"])

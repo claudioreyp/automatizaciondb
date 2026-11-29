@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from importlib import import_module
 from uuid import uuid4
 
@@ -9,11 +10,12 @@ from sqlalchemy import create_engine, inspect, select, text
 from app import auth, auth_sessions
 from app.database import SessionLocal
 from app.models import (
-    Branch, CashRegister, CashSession, Membership, Payment, RestaurantTable, StaffMember,
+    Branch, CashRegister, CashSession, Membership, Order, Payment, RestaurantTable, StaffMember,
     StaffMemberBranch, StaffMemberCashRegister, StaffMemberRole,
 )
 from app.realtime import staff_notification
 from test_command_workflow import create_order, send_order
+from test_pos_printing import enable as enable_printing, jobs
 
 
 @pytest.fixture
@@ -50,6 +52,150 @@ def second_register(tenant):
         return register.id
 
 
+def test_cut_history_filters_and_options_cover_all_authorized_pages(client, tenant, staff_session, auth_headers):
+    register = tenant["register_id"]
+    second = second_register(tenant)
+    hidden = second_register(tenant)
+    unused = second_register(tenant)
+    cashier = staff_session(["cashier"], registers=[register, second])
+    with SessionLocal.begin() as db:
+        other = CashRegister(branch_id=tenant["other_branch_id"], business_id=tenant["other_business_id"],
+                             name="Otra sucursal")
+        db.add(other)
+        db.flush()
+        db.add(Membership(auth_user_id="legacy", full_name="Autor anterior", role="cashier",
+                          branch_id=tenant["branch_id"], business_id=tenant["business_id"]))
+
+        def add_cut(register_id, actor, name, day, *, status="closed"):
+            box = db.get(CashRegister, register_id)
+            session = CashSession(register_id=register_id, branch_id=box.branch_id, business_id=box.business_id,
+                                  status=status, opened_by="opening-actor", closed_by=actor, actor_display_name=name,
+                                  closed_at=datetime(2026, 11, day, 18, tzinfo=timezone.utc), result="balanced")
+            db.add(session)
+            db.flush()
+            return session.id
+
+        add_cut(register, "legacy", None, 18)
+        original = add_cut(register, "actor-1", "Nombre anterior", 19)
+        chosen = add_cut(register, "actor-1", "Ana", 20)
+        add_cut(second, "actor-2", "Ana", 21)
+        archived_cut = add_cut(hidden, "excluded", "Sin acceso", 22)
+        archived = db.get(CashRegister, hidden)
+        archived.name = "Caja anterior"
+        archived.active = False
+        archived.archived_at = datetime(2026, 11, 23, tzinfo=timezone.utc)
+        add_cut(other.id, "external", "Otro negocio", 23)
+        add_cut(register, "not-closed", "Turno abierto", 24, status="open")
+
+    url = "/api/v1/cash/cuts"
+    params = {"branch_id": tenant["branch_id"], "page_size": 1, "include_creators": True}
+    response = client.get(url, params={**params, "page": 2}, headers=cashier)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["total"] == data["pages"] == 4
+    assert data["items"][0]["id"] == chosen
+    creators = [{"id": "actor-1", "name": "Ana"}, {"id": "actor-2", "name": "Ana"},
+                {"id": "legacy", "name": "Autor anterior"}]
+    assert data["creators"] == creators
+    assert {box["id"] for box in data["registers"]} == {register, second}
+    filters = {**params, "cut_id": original, "created_by": "actor-1", "date_from": "2026-11-19",
+               "date_to": "2026-11-19", "register_id": register, "result": "balanced"}
+    filtered = client.get(url, params=filters, headers=cashier).json()
+    assert filtered["creators"] == creators and filtered["total"] == 1
+    assert filtered["registers"] == data["registers"]
+    record, = filtered["items"]
+    assert (record["id"], record["created_by"], record["created_by_id"]) == (original, "Nombre anterior", "actor-1")
+    assert client.get(url, params={**filters, "created_by": "actor-2"}, headers=cashier).json()["total"] == 0
+    assert client.get(url, params={**params, "register_id": hidden}, headers=cashier).status_code == 404
+    archive = client.get(url, params={**params, "register_id": hidden}, headers=auth_headers)
+    assert archive.status_code == 200, archive.text
+    assert [cut["id"] for cut in archive.json()["items"]] == [archived_cut]
+    assert {box["id"]: box["name"] for box in archive.json()["registers"]} == {
+        register: "Caja", second: "Segunda", hidden: "Caja anterior",
+    }
+    branch = {"branch_id": tenant["branch_id"]}
+    operating = client.get("/api/v1/cash/registers", params=branch, headers=auth_headers)
+    assert {box["id"] for box in operating.json()} == {register, second, unused}
+    assert not {"creators", "registers"}.intersection(client.get(url, params=branch, headers=cashier).json())
+
+
+@pytest.mark.parametrize("available_count", [0, 1, 2])
+@pytest.mark.parametrize("restricted", [True, False], ids=["cashier", "owner"])
+def test_deferred_checkout_uses_only_active_authorized_registers(
+    client, tenant, staff_session, auth_headers, available_count, restricted,
+):
+    registers = [tenant["register_id"], second_register(tenant)]
+    if restricted:
+        actor = staff_session(["cashier"], registers=registers[:available_count])
+    else:
+        actor = auth_headers
+        with SessionLocal.begin() as db:
+            for register_id in registers[available_count:]:
+                db.get(CashRegister, register_id).active = False
+    order = create_order(client, tenant, auth_headers, dine_in=True)
+    endpoint = f"/api/v1/orders/{order['id']}/table-checkout/start"
+    headers = {**actor, "Idempotency-Key": "deferred"}
+    body = {"expected_version": order["version"], "defer_register": True}
+    result = client.post(endpoint, headers=headers, json=body)
+    if not available_count:
+        assert result.status_code == 403
+        with SessionLocal() as db:
+            assert db.get(Order, order["id"]).checkout_started_at is None
+        return
+    assert result.status_code == 200, result.text
+    prepared = result.json()["order"]
+    assert prepared["checkout_started_at"]
+    assert prepared["checkout_register_id"] == (registers[0] if available_count == 1 else None)
+    assert client.post(endpoint, headers=headers, json=body).json() == result.json()
+
+
+@pytest.mark.parametrize("already_paid", [False, True])
+def test_cashier_selects_register_at_payment_or_releases_an_already_paid_table(
+    client, tenant, staff_session, auth_headers, already_paid,
+):
+    enable_printing(tenant)
+    assigned = tenant["register_id"]
+    second = second_register(tenant)
+    cashier = staff_session(["cashier"], registers=[assigned, second])
+    order = create_order(client, tenant, auth_headers, dine_in=True)
+    base = f"/api/v1/orders/{order['id']}"
+    payment = {"method": "card", "amount": order["total"], "register_id": second}
+    if already_paid:
+        prior = client.post(base + "/payments", headers={**cashier, "Idempotency-Key": "prior"},
+                            json={**payment, "expected_version": order["version"]})
+        assert prior.status_code == 201, prior.text
+        order = prior.json()["order"]
+    start = base + "/table-checkout/start"
+    assert client.post(start, headers={**cashier, "Idempotency-Key": "legacy"},
+                       json={"expected_version": order["version"]}).status_code == 409
+    prepared = client.post(start, headers={**cashier, "Idempotency-Key": "deferred"},
+                           json={"expected_version": order["version"], "defer_register": True})
+    assert prepared.status_code == 200, prepared.text
+    assert prepared.json()["order"]["checkout_register_id"] is None
+    receipt, = jobs(client, order, auth_headers)["items"]
+    assert receipt["job_type"] == "customer_receipt"
+    pay = base + "/table-checkout/pay"
+    body = {"expected_version": prepared.json()["order"]["version"], "payments": [] if already_paid else [payment]}
+    if already_paid:
+        no_registers = staff_session(["cashier"], registers=[])
+        assert client.post(pay, headers={**no_registers, "Idempotency-Key": "denied"}, json=body).status_code == 403
+    else:
+        forbidden = {**payment, "register_id": second_register(tenant)}
+        assert client.post(pay, headers={**cashier, "Idempotency-Key": "denied"},
+                           json={**body, "payments": [forbidden]}).status_code == 404
+    headers = {**cashier, "Idempotency-Key": "release"}
+    paid = client.post(pay, headers=headers, json=body)
+    assert paid.status_code == 200, paid.text
+    assert paid.json()["order"]["checkout_register_id"] is None
+    assert paid.json()["order"]["table_released_at"]
+    assert paid.json()["table"]["status"] == "available"
+    assert client.post(pay, headers=headers, json=body).json() == paid.json()
+    assert jobs(client, order, auth_headers)["items"] == [receipt]
+    with SessionLocal() as db:
+        only_payment = db.scalars(select(Payment)).one()
+        assert db.get(CashSession, only_payment.cash_session_id).register_id == second
+
+
 def test_waiter_sends_table_check_to_assigned_cashier_after_kitchen_completes(client, tenant, staff_session):
     assigned = tenant["register_id"]
     other = second_register(tenant)
@@ -68,6 +214,10 @@ def test_waiter_sends_table_check_to_assigned_cashier_after_kitchen_completes(cl
     assert client.get(f"/api/v1/orders/{order['id']}", headers=cook).status_code == 403
     start = f"/api/v1/orders/{order['id']}/table-checkout/start"
     version = completed.json()["order"]["version"]
+    assert client.post(start, headers={**cashier, "Idempotency-Key": "mixed"},
+                       json={"register_id": assigned, "defer_register": True}).status_code == 422
+    assert client.post(start, headers={**waiter, "Idempotency-Key": "defer"},
+                       json={"expected_version": version, "defer_register": True}).status_code == 403
     bad = client.post(start, headers={**waiter, "Idempotency-Key": "wrong"},
                       json={"expected_version": version, "register_id": other})
     assert bad.status_code == 404
@@ -75,6 +225,10 @@ def test_waiter_sends_table_check_to_assigned_cashier_after_kitchen_completes(cl
                           json={"expected_version": version, "register_id": assigned})
     assert handoff.status_code == 200, handoff.text
     assert handoff.json()["order"]["checkout_register_id"] == assigned
+    continued = client.post(start, headers={**cashier, "Idempotency-Key": "preserve-handoff"},
+                            json={"expected_version": handoff.json()["order"]["version"], "defer_register": True})
+    assert continued.status_code == 200, continued.text
+    assert continued.json()["order"]["checkout_register_id"] == assigned
     with SessionLocal() as db:
         assert db.query(Payment).count() == db.query(CashSession).count() == 0
     pay = f"/api/v1/orders/{order['id']}/table-checkout/pay"
