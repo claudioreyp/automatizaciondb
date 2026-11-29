@@ -600,6 +600,13 @@ class OrderCommand(ApiModel):
 
 class TableCheckoutStart(OrderCommand):
     register_id: int | None = Field(default=None, gt=0)
+    defer_register: bool = False
+
+    @model_validator(mode="after")
+    def validate_register_choice(self) -> "TableCheckoutStart":
+        if self.defer_register and self.register_id is not None:
+            raise ValueError("Para elegir la caja al cobrar, omite register_id.")
+        return self
 
 
 class OrderTransition(ApiModel):

@@ -2074,7 +2074,8 @@ def _confirmed_payment_total(db: Session, order: Order) -> Decimal:
     )
 
 
-def start_table_checkout(db: Session, user: AuthContext, order: Order, *, register_id: int | None = None) -> Order:
+def start_table_checkout(db: Session, user: AuthContext, order: Order, *, register_id: int | None = None,
+                         defer_register: bool = False) -> Order:
     _ensure_table_order(order)
     if order.table_released_at is not None:
         raise CodedHTTPException(409, "Table is already released", "TABLE_ALREADY_RELEASED")
@@ -2085,7 +2086,7 @@ def start_table_checkout(db: Session, user: AuthContext, order: Order, *, regist
             "TABLE_HAS_NO_PRODUCTS",
         )
     ensure_no_open_payment_evidence(db, order, "starting table checkout")
-    register_id = checkout_register(db, user, order, register_id, for_update=True)
+    register_id = checkout_register(db, user, order, register_id, for_update=True, allow_deferred=defer_register)
     if order.checkout_started_at is not None and order.checkout_register_id is None and register_id is not None:
         order.checkout_register_id = register_id
         order.version += 1
@@ -2138,7 +2139,7 @@ def pay_table_checkout(
     already_paid = _confirmed_payment_total(db, order)
     remaining = max(money(order.total) - already_paid, Decimal("0"))
     if order.checkout_register_id is not None or not payment_payloads:
-        checkout_register(db, user, order, order.checkout_register_id)
+        checkout_register(db, user, order, order.checkout_register_id, allow_deferred=not payment_payloads)
     requested_total = money(
         sum((money(payload.amount) for payload in payment_payloads), Decimal("0"))
     )

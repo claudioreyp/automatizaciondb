@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import HTTPException
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import Select, and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from .auth import AuthContext
@@ -307,19 +307,25 @@ def open_or_get_cash_session(
     return session, True
 
 
-def checkout_register(db: Session, user: AuthContext, order: Order, register_id: int | None, *, for_update: bool = False) -> int | None:
+def checkout_register(db: Session, user: AuthContext, order: Order, register_id: int | None, *,
+                      for_update: bool = False, allow_deferred: bool = False) -> int | None:
     if order.checkout_register_id is not None:
         if register_id is not None and register_id != order.checkout_register_id:
             raise CodedHTTPException(409, "La cuenta se envió a otra caja.", "CHECKOUT_REGISTER_MISMATCH")
         register_id = order.checkout_register_id
-    if register_id is None and user.cash_register_ids is not None:
-        available = list(db.scalars(select(CashRegister.id).where(
-            CashRegister.id.in_(user.cash_register_ids), CashRegister.branch_id == order.branch_id,
-            CashRegister.business_id == order.business_id, CashRegister.active.is_(True), CashRegister.archived_at.is_(None),
-        )))
+    if register_id is None and (user.cash_register_ids is not None or allow_deferred):
+        options = select(CashRegister.id).where(
+            CashRegister.branch_id == order.branch_id, CashRegister.business_id == order.business_id,
+            CashRegister.active.is_(True), CashRegister.archived_at.is_(None),
+        )
+        if user.cash_register_ids is not None:
+            options = options.where(CashRegister.id.in_(user.cash_register_ids))
+        available = list(db.scalars(options.limit(2)))
         if not available:
             raise CodedHTTPException(403, "No tienes una caja asignada en esta sucursal.", "CASH_REGISTER_FORBIDDEN")
         if len(available) != 1:
+            if allow_deferred:
+                return None
             raise CodedHTTPException(409, "Selecciona una de tus cajas asignadas.", "CASH_REGISTER_AMBIGUOUS")
         register_id = available[0]
     if register_id is not None:
@@ -864,6 +870,23 @@ def order_refunds(db: Session, order: Order) -> list[dict]:
         "created_at": movement.created_at} for movement, session, register in rows]
 
 
+def cut_history_creators(db: Session, authorized_cuts: Select, branch: Branch) -> list[dict[str, str]]:
+    # Use the latest closed cut per actor so name changes do not duplicate options.
+    ranked = authorized_cuts.with_only_columns(
+        CashSession.closed_by.label("actor_id"),
+        CashSession.actor_display_name.label("name"),
+        func.row_number().over(
+            partition_by=CashSession.closed_by,
+            order_by=(CashSession.closed_at.desc().nulls_last(), CashSession.id.desc()),
+        ).label("position"),
+    ).where(CashSession.closed_by.is_not(None), CashSession.closed_by != "").subquery()
+    creators = []
+    for actor_id, name in db.execute(select(ranked.c.actor_id, ranked.c.name).where(ranked.c.position == 1)):
+        name = name or actor_name_by_id(db, actor_id, business_id=branch.business_id, branch_id=branch.id)
+        creators.append({"id": actor_id, "name": name})
+    return sorted(creators, key=lambda creator: (creator["name"].casefold(), creator["id"]))
+
+
 def cut_history_item(
     db: Session,
     session: CashSession,
@@ -888,6 +911,7 @@ def cut_history_item(
         "branch_id": session.branch_id,
         "register": {"id": register.id, "name": register.name},
         "created_by": display_name,
+        "created_by_id": session.closed_by,
         "result": _session_result(session),
         **reconciliation_state(session),
         "total_expected_amount": float(total_expected),
