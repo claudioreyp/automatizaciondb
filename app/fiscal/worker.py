@@ -11,6 +11,9 @@ from .security import CredentialVault, issuer_credentials, sanitize
 from .transport import ApiSunatClient, MockApiSunatClient, ProviderError
 from .artifacts import ArtifactStore, download_provider_artifact
 
+# Seconds after a successful PENDIENTE read. Only the read is repeated, never sendBill.
+_PILOT_PENDING_DELAYS = (1,) * 20 + (2, 4, 8, 16, 32, 60)
+
 
 def _now():
     return datetime.now(timezone.utc)
@@ -67,16 +70,19 @@ def _scoped_jobs(settings):
     return query.where(FiscalDocument.environment.in_(("mock", "development")))
 
 
-def claim_job(session_factory, settings: FiscalSettings):
+def claim_job(session_factory, settings: FiscalSettings, *, artifacts_only=None, on_next_due=None):
     settings.require_enabled()
     if (settings.root / "RESTORE_RECONCILIATION_REQUIRED").exists():
         return None
     token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
     now = _now()
+    scoped = _scoped_jobs(settings)
+    if artifacts_only is not None:
+        scoped = scoped.where(FiscalJob.kind == "artifacts" if artifacts_only else FiscalJob.kind != "artifacts")
     with session_factory.begin() as db:
         # Recover leases even when the server died between sending and saving the reply.
-        expired = db.scalars(_scoped_jobs(settings).where(FiscalJob.status == "running", FiscalJob.lease_until <= now)
+        expired = db.scalars(scoped.where(FiscalJob.status == "running", FiscalJob.lease_until <= now)
                              .with_for_update(skip_locked=True, of=FiscalJob).limit(20)).all()
         for job in expired:
             document = db.get(FiscalDocument, job.document_id)
@@ -93,12 +99,20 @@ def claim_job(session_factory, settings: FiscalSettings):
             job.status, job.available_at = "queued", now
         # SessionLocal deliberately disables autoflush; make recovered work claimable now.
         db.flush()
-        queue = _scoped_jobs(settings).where(FiscalJob.status == "queued", FiscalJob.available_at <= now)
+        queue = scoped.where(FiscalJob.status == "queued")
         if settings.production_scope and not settings.production_issuance_enabled:
             queue = queue.where(FiscalJob.kind != "send")
-        job = db.scalar(queue.order_by(FiscalJob.available_at, FiscalJob.id)
+        due = queue.where(FiscalJob.available_at <= now)
+        job = db.scalar(due.order_by(FiscalJob.available_at, FiscalJob.id)
                         .with_for_update(skip_locked=True, of=FiscalJob).limit(1))
         if job is None:
+            if on_next_due:
+                upcoming = db.scalar(queue.with_only_columns(FiscalJob.available_at)
+                                     .where(FiscalJob.available_at > now).order_by(FiscalJob.available_at).limit(1))
+                if upcoming:
+                    if upcoming.tzinfo is None:
+                        upcoming = upcoming.replace(tzinfo=timezone.utc)
+                    on_next_due(max(0.0, (upcoming - _now()).total_seconds()))
             return None
         document = db.scalar(select(FiscalDocument).where(FiscalDocument.id == job.document_id).with_for_update())
         if document.local_status in {"accepted", "rejected", "exception"} and job.kind != "artifacts":
@@ -119,9 +133,10 @@ def claim_job(session_factory, settings: FiscalSettings):
         return job.id, digest, job.fencing_version, attempt.id, job.kind, document.id
 
 
-def run_once(session_factory, provider_factory=None, settings=None):
+def run_once(session_factory, provider_factory=None, settings=None, *, artifacts_only=None,
+             on_next_due=None, on_artifacts_queued=None):
     settings = settings or FiscalSettings.from_env()
-    claim = claim_job(session_factory, settings)
+    claim = claim_job(session_factory, settings, artifacts_only=artifacts_only, on_next_due=on_next_due)
     if claim is None:
         return False
     job_id, digest, version, attempt_id, kind, document_id = claim
@@ -176,6 +191,7 @@ def run_once(session_factory, provider_factory=None, settings=None):
         # Application exceptions after beginning a send can hide its result, too.
         error = ProviderError("LOCAL_PROCESSING_FAILED", outcome_unknown=kind == "send")
 
+    artifacts_queued = False
     with session_factory.begin() as db:
         job = db.scalar(select(FiscalJob).where(FiscalJob.id == job_id).with_for_update())
         current = db.scalar(select(FiscalDocument).where(FiscalDocument.id == document_id).with_for_update())
@@ -198,13 +214,29 @@ def run_once(session_factory, provider_factory=None, settings=None):
         current.version += 1
         if error:
             job.last_error_code = error.code
+            failed_attempts = job.attempts
+            if settings.production_scope and kind == "poll" and error.retryable:
+                # Status may legitimately stay pending through several successful reads.
+                failed_attempts = 1
+                previous = db.scalars(select(FiscalAttempt.outcome).where(
+                    FiscalAttempt.document_id == document_id, FiscalAttempt.kind == "poll",
+                    FiscalAttempt.id != attempt_id).order_by(FiscalAttempt.started_at.desc())
+                    .limit(max(0, settings.max_attempts - 1)))
+                for outcome in previous:
+                    if outcome != "error":
+                        break
+                    failed_attempts += 1
             _event(db, current, "provider_error", {"code": error.code, "outcome_unknown": error.outcome_unknown})
             if kind == "send" and error.outcome_unknown:
                 current.local_status = "unknown"
                 job.kind, job.status, job.attempts, job.available_at = "reconcile", "queued", 0, _now()
-            elif error.retryable and (kind != "send" or error.not_sent) and job.attempts < settings.max_attempts:
+                if error.retry_at:
+                    job.available_at = max(job.available_at, error.retry_at)
+            elif error.retryable and (kind != "send" or error.not_sent) and failed_attempts < settings.max_attempts:
                 job.status = "queued"
-                job.available_at = _now() + timedelta(seconds=retry_delay(job.attempts, random_value=random.random()))
+                job.available_at = _now() + timedelta(seconds=retry_delay(failed_attempts, random_value=random.random()))
+                if error.retry_at:
+                    job.available_at = max(job.available_at, error.retry_at)
                 if kind == "send":
                     current.local_status = "queued"
             else:
@@ -228,15 +260,22 @@ def run_once(session_factory, provider_factory=None, settings=None):
             _apply_state(current, result)
             _event(db, current, "provider_status", {"status": current.provider_status})
             if current.provider_status == "PENDIENTE":
-                if job.attempts >= settings.max_attempts:
+                pilot_poll = bool(settings.production_scope and kind == "poll")
+                limit = len(_PILOT_PENDING_DELAYS) + 1 if pilot_poll else settings.max_attempts
+                if job.attempts >= limit:
                     job.status = "manual_review"
                     job.last_error_code = "PENDING_REVIEW_REQUIRED"
                 else:
-                    job.status, job.available_at = "queued", _now() + timedelta(seconds=retry_delay(job.attempts, random_value=random.random()))
+                    delay = (_PILOT_PENDING_DELAYS[job.attempts - 1] if pilot_poll
+                             else retry_delay(job.attempts, random_value=random.random()))
+                    job.status, job.available_at = "queued", _now() + timedelta(seconds=delay)
             elif current.provider_status in {"ACEPTADO", "RECHAZADO"}:
                 job.kind, job.status, job.attempts, job.available_at = "artifacts", "queued", 0, _now()
+                artifacts_queued = True
             else:
                 job.status = "done"
+    if artifacts_queued and on_artifacts_queued:
+        on_artifacts_queued()
     return True
 
 

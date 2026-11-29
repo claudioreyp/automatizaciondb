@@ -1,6 +1,8 @@
 """Documented APISUNAT REST transport. HTTP success is never tax acceptance."""
 from dataclasses import dataclass
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPException, HTTPSConnection
 import re
@@ -17,11 +19,29 @@ PDF_FORMATS = {"A4", "A5", "ticket58mm", "ticket80mm"}
 
 
 class ProviderError(Exception):
-    def __init__(self, code: str, *, retryable=False, outcome_unknown=False, not_sent=False, provider_response=None):
+    def __init__(self, code: str, *, retryable=False, outcome_unknown=False, not_sent=False, provider_response=None,
+                 retry_at: datetime | None = None):
         super().__init__(code)
         self.code, self.retryable = code, retryable
         self.outcome_unknown, self.not_sent = outcome_unknown, not_sent
         self.provider_response = provider_response
+        self.retry_at = retry_at
+
+
+def _rate_limit_until(header: str):
+    now = datetime.now(timezone.utc)
+    if header.isascii() and header.isdecimal():
+        try:
+            return now + timedelta(seconds=int(header))
+        except (ValueError, OverflowError):
+            return datetime.max.replace(tzinfo=timezone.utc)
+    try:
+        date = parsedate_to_datetime(header)
+        if date.tzinfo is not None:
+            return max(now, date)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return now + timedelta(seconds=5)
 
 
 @dataclass(frozen=True)
@@ -43,7 +63,9 @@ def private_get(url: str, limit: int) -> httpx.Response:
             content = reply.read(limit + 1)
             if len(content) > limit:
                 raise ProviderError("PROVIDER_RESPONSE_TOO_LARGE")
-            return httpx.Response(reply.status, content=content)
+            retry_after = reply.getheader("Retry-After") if reply.status == 429 else None
+            return httpx.Response(reply.status, headers={"Retry-After": retry_after} if retry_after else {},
+                                  content=content)
         except (HTTPException, OSError):
             raise ProviderError("PROVIDER_READ_FAILED", retryable=True) from None
 
@@ -107,7 +129,8 @@ class ApiSunatClient:
             raise ProviderError("AUTHENTICATION_FAILED", not_sent=sending)
         if response.status_code == 429:
             # No provider guarantee that a send error had no effect: reconcile sends.
-            raise ProviderError("PROVIDER_RATE_LIMIT", retryable=not sending, outcome_unknown=sending)
+            raise ProviderError("PROVIDER_RATE_LIMIT", retryable=not sending, outcome_unknown=sending,
+                                retry_at=_rate_limit_until(response.headers.get("retry-after", "").strip()))
         if response.status_code >= 500:
             raise ProviderError("PROVIDER_UNAVAILABLE", retryable=not sending, outcome_unknown=sending)
         if response.status_code != 200:
@@ -155,7 +178,12 @@ class ApiSunatClient:
             raise ProviderError("FISCAL_PRODUCTION_SEND_DISABLED", not_sent=True)
         if not contract_verified:
             raise ProviderError("CONTRACT_UNVERIFIED", not_sent=True)
-        numbering = self.check_connection(match[2], match[3])
+        try:
+            numbering = self.check_connection(match[2], match[3])
+        except ProviderError as error:
+            # Only lastDocument was attempted; the bill has not been submitted.
+            error.not_sent = True
+            raise
         requested_number = int(match[4])
         last_number = numbering["lastNumber"]
         if ((last_number is not None and requested_number <= int(last_number))

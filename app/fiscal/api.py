@@ -13,6 +13,7 @@ from ..database import get_db
 from . import service
 from .artifacts import read_artifact, spool_email
 from .config import FiscalSettings
+from .runner import wake_pilot_worker
 from .models import FiscalArtifact, FiscalDocument, FiscalEvent, FiscalSeries
 from .schemas import (DocumentInput, DocumentOutput, DocumentsOutput, FiscalError, LocalMailOutput,
                       MailInput, PreviewInput, PreviewOutput, SettingsInput, SettingsOutput)
@@ -269,6 +270,9 @@ def create(body: DocumentInput, idempotency_key: str = Header(alias="Idempotency
         document = service.existing_receipt(db, user, idempotency_key, service.fingerprint(body))
         if document is None:
             service.fail("FISCAL_RESERVATION_CONFLICT", "La venta o numeración ya está reservada; consulta los comprobantes")
+    else:
+        if document.environment == "production" and document.local_status == "queued":
+            wake_pilot_worker()
     return service.serialize_document(db, document)
 
 
@@ -308,6 +312,8 @@ def reconcile(document_id: str, idempotency_key: str = Header(alias="Idempotency
     result = service.serialize_document(db, row)
     service.save_operation_receipt(db, user, scope, idempotency_key, fingerprint, result)
     db.commit()
+    if row.environment == "production":
+        wake_pilot_worker()
     return result
 
 
