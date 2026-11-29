@@ -23,6 +23,7 @@ def revision(candidate, monkeypatch):
     record.address_correction_from_version = 1
     record.profile.address = "Domicilio corregido"
     record.profile.ubigeo = "200114"
+    record.profile.verification_note = "Domicilio cotejado con la ficha actualizada"
     return record, settings, provider
 
 
@@ -39,9 +40,11 @@ def test_correction_is_audited_once_and_preserves_issuer_and_numbering(revision)
         assert pilot.enroll(db, record, settings, provider, apply=True) == "ALREADY_ENROLLED"
         issuer = db.scalar(select(FiscalIssuer))
         assert issuer.provider_persona_id == persona
-        assert profile_data(issuer) == before | {"address": "Domicilio corregido", "ubigeo": "200114", "version": 2}
+        assert profile_data(issuer) == before | {"address": "Domicilio corregido", "ubigeo": "200114",
+                                                 "verification_note": record.profile.verification_note, "version": 2}
         revisions = db.scalars(select(FiscalTaxProfile).order_by(FiscalTaxProfile.revision)).all()
         assert len(revisions) == 2 and revisions[1].snapshot == profile_data(issuer)
+        assert revisions[0].snapshot["verification_note"] == before["verification_note"]
         assert revisions[1].verified_by == "operator:" + record.verified_by
         assert dict(db.execute(select(FiscalSeries.series, FiscalSeries.last_number)).all()) == {"F123": 9, "B123": 0}
         assert db.scalar(select(FiscalDocument.id)) is None and db.scalar(select(FiscalJob.id)) is None
@@ -51,7 +54,8 @@ def test_correction_is_audited_once_and_preserves_issuer_and_numbering(revision)
 
 @pytest.mark.parametrize("difference,expected", [("version", "ADDRESS_VERSION_CONFLICT"),
     ("business", "POS_SCOPE_MISMATCH"), ("legal_name", "CONFIGURED_DIFFERENTLY"),
-    ("persona", "CONFIGURED_DIFFERENTLY"), ("series", "SERIES_MISMATCH"), ("enabled", "PAUSED_PILOT")])
+    ("persona", "CONFIGURED_DIFFERENTLY"), ("series", "SERIES_MISMATCH"), ("enabled", "PAUSED_PILOT"),
+    ("note_only", "CONFIGURED_DIFFERENTLY")])
 def test_correction_rejects_conflicting_profile_and_active_issuance(revision, difference, expected):
     record, settings, provider = revision
     if difference == "version":
@@ -67,6 +71,8 @@ def test_correction_rejects_conflicting_profile_and_active_issuance(revision, di
         record.reviewed_last_numbers["F987"] = record.reviewed_last_numbers.pop("F123")
     elif difference == "enabled":
         settings = replace(settings, production_issuance_enabled=True)
+    elif difference == "note_only":
+        record.profile.address, record.profile.ubigeo = "Dirección sintética", "150101"
     with SessionLocal.begin() as db, pytest.raises(ValueError, match=expected):
         pilot.enroll(db, record, settings, provider, apply=True)
     with SessionLocal.begin() as db:

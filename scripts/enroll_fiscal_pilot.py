@@ -66,9 +66,11 @@ def verify_existing(db, issuer, enrollment, settings, *, numbering=None):
     values = profile.model_dump(mode="json", exclude={"expected_version", "series", "verification_confirmed"})
     values["default_tax_rate"] = profile.default_tax_rate
     differences = {key for key, value in values.items() if getattr(issuer, key) != value}
+    allowed_correction = (enrollment.address_correction_from_version is not None
+                          and differences & {"address", "ubigeo"}
+                          and differences <= {"address", "ubigeo", "verification_note"})
     if (not settings.matches_issuer(issuer) or issuer.provider_persona_id != enrollment.persona_id
-            or (differences and (enrollment.address_correction_from_version is None
-                                 or not differences <= {"address", "ubigeo"}))):
+            or (differences and not allowed_correction)):
         raise ValueError("ENROLLMENT_ALREADY_CONFIGURED_DIFFERENTLY")
     rows = db.scalars(select(FiscalSeries).where(FiscalSeries.issuer_id == issuer.id,
         FiscalSeries.environment == "production", FiscalSeries.enabled.is_(True)))
@@ -104,6 +106,7 @@ def enroll(db, enrollment, settings, provider, *, apply):
             if verify_existing(db, issuer, enrollment, settings):
                 issuer.address = enrollment.profile.address
                 issuer.ubigeo = enrollment.profile.ubigeo
+                issuer.verification_note = enrollment.profile.verification_note
                 issuer.version += 1
                 issuer.verified_at = utcnow()
                 db.add(FiscalTaxProfile(issuer_id=issuer.id, revision=issuer.version,
