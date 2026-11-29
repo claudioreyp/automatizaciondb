@@ -1,10 +1,12 @@
 """Fiscal operations for authorized POS staff in an enabled branch."""
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from ..auth import AuthContext, get_current_user, require_active_scope
 from ..database import get_db
@@ -14,14 +16,16 @@ from .config import FiscalSettings
 from .models import FiscalArtifact, FiscalDocument, FiscalEvent, FiscalSeries
 from .schemas import (DocumentInput, DocumentOutput, DocumentsOutput, FiscalError, LocalMailOutput,
                       MailInput, PreviewInput, PreviewOutput, SettingsInput, SettingsOutput)
-from .security import CredentialVault, production_credentials
+from .security import CredentialVault, issuer_credentials
 from .transport import ApiSunatClient, ProviderError
 from .identity import IdentityInput, IdentityOutput, limit_lookups, lookup_buyer_ruc, lookup_dni
 from .padron import lookup_ruc
 from .pilot_owner import router as first_access_router
+from . import owner_link
 from .sales_access import (SalesGrantInput, can_manage_fiscal, can_sell, list_grants,
                            require_sale_access, set_grant)
 from .thermal_receipts import ThermalPreviewInput, thermal_pdf_response, thermal_preview_response
+from .tax_treatment import TaxTreatmentInput, save_tax_treatment
 
 router = APIRouter(prefix="/api/v1/fiscal", tags=["Facturación electrónica del POS"], responses={
     status: {"model": FiscalError, "description": description} for status, description in (
@@ -57,6 +61,36 @@ def fiscal_user(request: Request, user: AuthContext = Depends(get_current_user),
     return user
 
 
+def fiscal_settings_reader(user: AuthContext = Depends(fiscal_human)):
+    if not (can_manage_fiscal(user) or FiscalSettings.from_env().allows_scope(user.business_id, user.branch_id)
+            and "owner" in {user.role, *user.roles}):
+        service.fail("FISCAL_HUMAN_PERMISSION_REQUIRED", "Se requiere acceso a la configuración fiscal.", 403)
+    return user
+
+
+def fiscal_owner(user: AuthContext = Depends(fiscal_human)):
+    if not FiscalSettings.from_env().allows_scope(user.business_id, user.branch_id):
+        service.fail("FISCAL_PILOT_UNAVAILABLE", "Vinculación no disponible en esta sucursal.", 404)
+    if "owner" not in {user.role, *user.roles}:
+        service.fail("FISCAL_OWNER_REQUIRED", "Solo el dueño puede vincular este restaurante.", 403)
+    return user
+
+
+@router.get("/link", response_model=owner_link.LinkStatus)
+def get_owner_link(response: Response, environment: Literal["production"] = "production",
+                   owner: AuthContext = Depends(fiscal_owner), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return owner_link.status(db, owner, FiscalSettings.from_env())
+
+
+@router.put("/link", response_model=owner_link.LinkStatus, openapi_extra=owner_link.REQUEST_SCHEMA)
+async def save_owner_link(request: Request, response: Response, owner: AuthContext = Depends(fiscal_owner),
+                          db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    form = await owner_link.read_form(request)
+    return await run_in_threadpool(owner_link.verify_and_save, db, owner, FiscalSettings.from_env(), form)
+
+
 def fiscal_sales_user(user: AuthContext = Depends(fiscal_human), db: Session = Depends(get_db)):
     pilot = FiscalSettings.from_env().allows_scope(user.business_id, user.branch_id)
     if not can_sell(db, user, pilot=pilot):
@@ -76,8 +110,16 @@ def identity_lookup(body: IdentityInput, response: Response,
     """Read-only suggestion for a complete document in an authorized settings or sale context."""
     response.headers["Cache-Control"] = "no-store"
     if body.usage == "issuer":
-        if not can_manage_fiscal(user):
+        settings = FiscalSettings.from_env()
+        pilot_owner = settings.allows_scope(user.business_id, user.branch_id) and "owner" in {user.role, *user.roles}
+        if not can_manage_fiscal(user) and not pilot_owner:
             service.fail("FISCAL_HUMAN_PERMISSION_REQUIRED", "Se requiere acceso a la configuración fiscal", 403)
+        if pilot_owner:
+            issuer = service.issuer_for(db, user)
+            if not settings.matches_issuer(issuer) or body.document_number != issuer.ruc:
+                service.fail("FISCAL_LINK_IDENTITY", "Consulta el RUC registrado para este emisor.", 422)
+            limit_lookups(user)
+            return lookup_buyer_ruc(db, user, body.document_number)
     else:
         require_sale_access(db, user, body.order_id)
         service.scoped_order(db, user, body.order_id)
@@ -129,7 +171,7 @@ def pilot_ready(settings, issuer):
     if not settings.matches_issuer(issuer) or not settings.production_issuance_enabled:
         return False
     try:
-        production_credentials(issuer.provider_persona_id)
+        issuer_credentials(issuer)
     except ValueError:
         return False
     return True
@@ -143,7 +185,7 @@ def active_sales_series(issuer):
 
 
 @router.post("/verify-connection")
-def verify_connection(user: AuthContext = Depends(fiscal_user), db: Session = Depends(get_db)):
+def verify_connection(user: AuthContext = Depends(fiscal_settings_reader), db: Session = Depends(get_db)):
     settings = FiscalSettings.from_env()
     issuer = service.issuer_for(db, user)
     if not settings.matches_issuer(issuer):
@@ -152,7 +194,7 @@ def verify_connection(user: AuthContext = Depends(fiscal_user), db: Session = De
     if not series:
         service.fail("SERIES_CONFIGURATION_REQUIRED", "Falta conciliar la serie del piloto.", 409)
     try:
-        client = ApiSunatClient(production_credentials(issuer.provider_persona_id), settings=settings)
+        client = ApiSunatClient(issuer_credentials(issuer), settings=settings)
         for row in series:
             client.check_connection(row.document_type, row.series)
     except (ValueError, ProviderError):
@@ -168,7 +210,7 @@ def settings_envelope(db, user):
         configured = False
         if configuration.matches_issuer(issuer):
             try:
-                production_credentials(issuer.provider_persona_id)
+                issuer_credentials(issuer)
                 configured = True
             except ValueError:
                 pass
@@ -189,7 +231,7 @@ def settings_envelope(db, user):
 
 
 @router.get("/settings", response_model=SettingsOutput)
-def get_settings(user: AuthContext = Depends(fiscal_user), db: Session = Depends(get_db)):
+def get_settings(user: AuthContext = Depends(fiscal_settings_reader), db: Session = Depends(get_db)):
     """Issuer, explicit tax configuration and server credential status; never secrets."""
     return settings_envelope(db, user)
 
@@ -267,6 +309,14 @@ def reconcile(document_id: str, idempotency_key: str = Header(alias="Idempotency
     service.save_operation_receipt(db, user, scope, idempotency_key, fingerprint, result)
     db.commit()
     return result
+
+
+@router.patch("/tax-treatment", response_model=SettingsOutput)
+def update_tax_treatment(body: TaxTreatmentInput, user: AuthContext = Depends(fiscal_owner),
+                         db: Session = Depends(get_db)):
+    save_tax_treatment(db, user, body)
+    db.commit()
+    return settings_envelope(db, user)
 
 
 @router.get("/documents/{document_id}/artifacts/{artifact_id}")

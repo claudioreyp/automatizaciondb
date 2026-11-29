@@ -14,7 +14,7 @@ from ..errors import CodedHTTPException
 from ..models import (CashMovement, CashSession, IdempotencyRecord, Order, OrderPaymentRequest,
                       Payment, PaymentEvidence, Product, utcnow)
 from .config import FiscalSettings, PILOT_REGIME, PILOT_RUC
-from .security import production_credentials
+from .security import issuer_credentials
 from .models import (FiscalArtifact, FiscalConcept, FiscalDocument, FiscalEvent, FiscalIssuer,
                      FiscalJob, FiscalSeries, FiscalTaxProfile)
 from .schemas import DocumentInput, PreviewInput, SettingsInput
@@ -383,7 +383,7 @@ def prepare_preview(db: Session, user: AuthContext, data: PreviewInput, *, lock=
                            "message": "Puedes revisar los importes. La emisión del piloto está pausada."})
         else:
             try:
-                production_credentials(issuer.provider_persona_id)
+                issuer_credentials(issuer)
             except ValueError:
                 fail("FISCAL_PRODUCTION_CREDENTIAL_REQUIRED", "Verifica la conexión de este emisor.", 409)
         if data.document_type == "03" and not data.customer.document_number:

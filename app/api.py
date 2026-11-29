@@ -1678,6 +1678,8 @@ def restaurant_context(
                         fiscal_access["fiscal_sales_enabled"] = True
                     if can_manage_fiscal(scoped_user):
                         fiscal_access["fiscal_management_enabled"] = True
+                    if pilot and "owner" in {scoped_user.role, *scoped_user.roles}:
+                        fiscal_access["fiscal_link_enabled"] = True
                     if pilot and sales:
                         fiscal_access.update(fiscal_pilot_enabled=True, fiscal_pilot_branch_id=branch_id)
                 except DBAPIError:

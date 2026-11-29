@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from .config import FiscalSettings
 from .models import FiscalSeries
-from .security import CredentialVault, production_credentials
+from .security import CredentialVault, issuer_credentials
 from .transport import BASE_URL, ApiSunatClient, ProviderError
 
 logger = logging.getLogger(__name__)
@@ -85,7 +85,7 @@ def lookup_provider_name(db, issuer, number, settings: FiscalSettings, kind: Lit
     stage = "CREDENTIAL"
     try:
         if production:
-            credentials = production_credentials(issuer.provider_persona_id)
+            credentials = issuer_credentials(issuer)
         else:
             credentials = CredentialVault(settings.root, settings.key_file).load(issuer.business_id, issuer.branch_id)
             if credentials.environment != "development" or not credentials.persona_token.startswith("DEV_"):

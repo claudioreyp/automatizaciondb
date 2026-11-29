@@ -16,8 +16,9 @@ from app.fiscal.config import FiscalSettings, PILOT_REGIME, PILOT_RUC
 from app.fiscal.models import FiscalSeries, FiscalTaxProfile
 from app.fiscal.pilot_scope import check_database, check_scope
 from app.fiscal.schemas import SettingsInput, StrictModel
-from app.fiscal.security import production_credentials
+from app.fiscal.security import issuer_credentials, production_credentials
 from app.fiscal.service import issuer_for, profile_data, save_settings
+from app.fiscal.tax_treatment import OWNER_CHANGE, TREATMENT_FIELDS
 from app.fiscal.transport import ApiSunatClient
 from app.models import Branch, Business, utcnow
 
@@ -61,11 +62,31 @@ def checked_numbering(provider, item):
     return answer["lastNumber"], answer["suggestedNumber"]
 
 
+def enrollment_credentials(db, settings, expected_persona_id=None):
+    business_id, branch_id = settings.production_scope
+    issuer = issuer_for(db, AuthContext("pilot-setup", "owner", business_id, branch_id))
+    if issuer:
+        if not settings.matches_issuer(issuer) or (expected_persona_id and issuer.provider_persona_id != expected_persona_id):
+            raise ValueError("ENROLLMENT_ISSUER_MISMATCH")
+        return issuer_credentials(issuer)
+    return production_credentials(expected_persona_id)
+
+
 def verify_existing(db, issuer, enrollment, settings, *, numbering=None):
     profile = enrollment.profile
     values = profile.model_dump(mode="json", exclude={"expected_version", "series", "verification_confirmed"})
     values["default_tax_rate"] = profile.default_tax_rate
     differences = {key for key, value in values.items() if getattr(issuer, key) != value}
+    if differences & TREATMENT_FIELDS:
+        # An owner-confirmed treatment survives retries of the original enrollment.
+        # Only values that still match the recorded revision take precedence.
+        recorded = db.scalar(select(FiscalTaxProfile.snapshot).where(
+            FiscalTaxProfile.issuer_id == issuer.id, FiscalTaxProfile.revision <= issuer.version,
+            FiscalTaxProfile.snapshot["change"].as_string() == OWNER_CHANGE
+        ).order_by(FiscalTaxProfile.revision.desc()).limit(1))
+        if recorded:
+            current = profile_data(issuer)
+            differences -= {field for field in TREATMENT_FIELDS if field in recorded and recorded[field] == current[field]}
     allowed_correction = (enrollment.address_correction_from_version is not None
                           and differences & {"address", "ubigeo"}
                           and differences <= {"address", "ubigeo", "verification_note"})
@@ -162,9 +183,9 @@ def main():
         enrollment = Enrollment.model_validate_json(args.profile.read_bytes())
         settings = FiscalSettings.from_env()
         verify_profile(enrollment, settings)
-        credentials = production_credentials(enrollment.persona_id)
-        provider = ApiSunatClient(credentials, settings=settings)
         with SessionLocal() as db:
+            credentials = enrollment_credentials(db, settings, enrollment.persona_id)
+            provider = ApiSunatClient(credentials, settings=settings)
             result = enroll(db, enrollment, settings, provider, apply=args.apply)
             if args.apply:
                 db.commit()

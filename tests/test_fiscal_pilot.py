@@ -105,7 +105,9 @@ def test_verified_restaurant_account_can_review_without_pin(pilot, tenant, monke
         context = response.json()
         assert context["fiscal_sales_enabled"] and context["fiscal_pilot_branch_id"] == branch
         assert not context.get("fiscal_management_enabled")
+        assert bool(context.get("fiscal_link_enabled")) is (role == "owner")
         client.headers["X-Branch-Id"] = str(branch)
+        assert client.get(root + "/link").status_code == (200 if role == "owner" else 403)
         profile = client.get(root + "/sales-profile").json()
         assert profile["production_preview_enabled"] and not profile["production_enabled"]
         assert {row["series"] for row in profile["issuer"]["series"]} == {"B001", "F001"}

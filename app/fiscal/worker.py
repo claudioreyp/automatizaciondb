@@ -7,7 +7,7 @@ import secrets
 from sqlalchemy import select
 from .config import FiscalSettings, PILOT_RUC, retry_delay
 from .models import FiscalArtifact, FiscalAttempt, FiscalDocument, FiscalEvent, FiscalIssuer, FiscalJob
-from .security import CredentialVault, production_credentials, sanitize
+from .security import CredentialVault, issuer_credentials, sanitize
 from .transport import ApiSunatClient, MockApiSunatClient, ProviderError
 from .artifacts import ArtifactStore, download_provider_artifact
 
@@ -27,7 +27,7 @@ def _provider(document, settings, *, issuer=None):
                 or document.ruc != PILOT_RUC or document.issuer_id != issuer.id):
             raise ProviderError("FISCAL_PILOT_SCOPE_MISMATCH", not_sent=True)
         try:
-            credentials = production_credentials(issuer.provider_persona_id)
+            credentials = issuer_credentials(issuer)
         except ValueError:
             raise ProviderError("FISCAL_CREDENTIAL_UNAVAILABLE", not_sent=True) from None
         return ApiSunatClient(credentials, settings=settings)

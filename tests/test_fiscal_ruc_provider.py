@@ -64,6 +64,29 @@ def test_authorized_cashier_can_lookup_in_own_order_with_issuance_paused(ruc, te
         assert private not in caplog.text
 
 
+def test_verified_owner_can_lookup_only_the_enrolled_issuer_with_its_saved_token(ruc, monkeypatch):
+    from cryptography.fernet import Fernet
+    from app.fiscal.security import pilot_link_cipher
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_current_user] = lambda: replace(ruc.user, role="owner", verified_account_session=True)
+    app.dependency_overrides[get_db] = lambda: ruc.db
+    monkeypatch.setenv("FISCAL_PILOT_LINK_KEY", Fernet.generate_key().decode())
+    monkeypatch.delenv("FISCAL_PILOT_PERSONA_TOKEN")
+    ruc.issuer.provider_token_ciphertext = pilot_link_cipher(ruc.issuer).encrypt(ruc.token.encode())
+    ruc.number = PILOT_RUC
+    ruc.payload["data"]["ruc"] = PILOT_RUC
+    with TestClient(app) as client:
+        body = {"usage": "issuer", "document_type": "RUC", "document_number": "20111111111"}
+        assert client.post("/api/v1/fiscal/identity-lookup", json=body).status_code == 422
+        assert not ruc.checked and not ruc.requests
+        body["document_number"] = PILOT_RUC
+        result = client.post("/api/v1/fiscal/identity-lookup", json=body)
+        assert result.status_code == 200 and result.json()["source"] == "apisunat"
+        assert result.json()["name"] == "Café del Sur S.A.C."
+        assert len(ruc.requests) == 1
+
+
 @pytest.mark.parametrize("state", ["found", "ambiguous", "not_found", "unavailable"])
 def test_resolve_locally_before_calling_provider(ruc, state, monkeypatch):
     local = {"source": "sunat_padron", "source_date": "2026-11-28", "status": state,

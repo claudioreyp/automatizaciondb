@@ -14,10 +14,9 @@ from app.database import engine
 from app.fiscal.config import FiscalSettings
 from app.fiscal.pilot_scope import BRANCH_SLUG, BUSINESS_SLUG, DATABASE, check_database, check_scope
 from app.fiscal.schemas import SeriesInput
-from app.fiscal.security import production_credentials
 from app.fiscal.transport import ApiSunatClient
 from app.models import Branch, Business
-from scripts.enroll_fiscal_pilot import Enrollment, checked_numbering, enroll, safe_error_code
+from scripts.enroll_fiscal_pilot import Enrollment, checked_numbering, enroll, enrollment_credentials, safe_error_code
 
 
 PROFILE_FILE = Path("/etc/secrets/perfil-piloto.json")
@@ -36,14 +35,14 @@ def fiscal_setup(db, settings):
         if len(names) != 2:
             raise ValueError("PILOT_REQUIRES_INVOICE_AND_RECEIPT_SERIES")
         items = [SeriesInput(document_type=kind, series=name) for kind, name in zip(("01", "03"), names)]
-        provider = ApiSunatClient(production_credentials(os.getenv("FISCAL_PILOT_PERSONA_ID")), settings=settings)
+        provider = ApiSunatClient(enrollment_credentials(db, settings, os.getenv("FISCAL_PILOT_PERSONA_ID")), settings=settings)
         evidence = []
         for item in items:
             last, suggested = checked_numbering(provider, item)
             evidence.append({"series": item.series, "lastNumber": last, "suggestedNumber": suggested})
         return json.dumps({"environment": "production", "numbering": evidence}, separators=(",", ":"))
     enrollment = Enrollment.model_validate_json(PROFILE_FILE.read_bytes())
-    provider = ApiSunatClient(production_credentials(enrollment.persona_id), settings=settings)
+    provider = ApiSunatClient(enrollment_credentials(db, settings, enrollment.persona_id), settings=settings)
     return enroll(db, enrollment, settings, provider, apply=True)
 
 

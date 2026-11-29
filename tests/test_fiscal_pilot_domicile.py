@@ -7,6 +7,8 @@ from sqlalchemy import select
 from app.database import SessionLocal
 from app.fiscal.models import FiscalDocument, FiscalIssuer, FiscalJob, FiscalSeries, FiscalTaxProfile
 from app.fiscal.service import profile_data
+from app.auth import AuthContext
+from app.fiscal.tax_treatment import TaxTreatmentInput, save_tax_treatment
 from scripts import enroll_fiscal_pilot as pilot
 from test_fiscal_enrollment import candidate
 
@@ -50,6 +52,27 @@ def test_correction_is_audited_once_and_preserves_issuer_and_numbering(revision)
         assert db.scalar(select(FiscalDocument.id)) is None and db.scalar(select(FiscalJob.id)) is None
     pilot.check_scope.assert_called_with(ANY, allow_empty=False)
     assert pilot.check_database.call_count == 3
+
+
+@pytest.mark.parametrize("drift", ["default_affectation", "legal_name"])
+def test_redeploy_retains_owner_reviewed_treatment_but_rejects_other_drift(revision, drift):
+    record, settings, provider = revision
+    with SessionLocal.begin() as db:
+        assert pilot.enroll(db, record, settings, provider, apply=True) == "ADDRESS_CORRECTED_ISSUANCE_PAUSED"
+        issuer = db.scalar(select(FiscalIssuer))
+        owner = AuthContext("verified-owner", "owner", issuer.business_id, issuer.branch_id)
+        data = TaxTreatmentInput(expected_version=issuer.version, products={"affectation": "10", "tax_rate": "18.00"},
+            delivery={"affectation": "30", "tax_rate": "0.00"}, reduced_rate_verified=False,
+            verification_confirmed=True, verification_note="Tratamiento cotejado por el titular")
+        save_tax_treatment(db, owner, data)
+    with SessionLocal.begin() as db:
+        assert pilot.enroll(db, record, settings, provider, apply=True) == "ALREADY_ENROLLED"
+        issuer = db.scalar(select(FiscalIssuer))
+        assert issuer.tax_profiles["delivery"]["affectation"] == "30" and issuer.version == 3
+        setattr(issuer, drift, "20" if drift == "default_affectation" else "Otra empresa")
+        db.flush()
+        with pytest.raises(ValueError, match="CONFIGURED_DIFFERENTLY"):
+            pilot.enroll(db, record, settings, provider, apply=True)
 
 
 @pytest.mark.parametrize("difference,expected", [("version", "ADDRESS_VERSION_CONFLICT"),
