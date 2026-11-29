@@ -13,12 +13,13 @@ from sqlalchemy import select
 from app.auth import AuthContext
 from app.database import SessionLocal
 from app.fiscal.config import FiscalSettings, PILOT_REGIME, PILOT_RUC
-from app.fiscal.models import FiscalSeries
+from app.fiscal.models import FiscalSeries, FiscalTaxProfile
+from app.fiscal.pilot_scope import check_database, check_scope
 from app.fiscal.schemas import SettingsInput, StrictModel
 from app.fiscal.security import production_credentials
-from app.fiscal.service import issuer_for, save_settings
+from app.fiscal.service import issuer_for, profile_data, save_settings
 from app.fiscal.transport import ApiSunatClient
-from app.models import Branch, Business
+from app.models import Branch, Business, utcnow
 
 
 class Enrollment(StrictModel):
@@ -34,6 +35,7 @@ class Enrollment(StrictModel):
     reviewed_last_numbers: dict[str, int] = Field(min_length=2, max_length=2)
     replacement_token_installed: Literal[True]
     profile: SettingsInput
+    address_correction_from_version: int | None = Field(default=None, ge=1, strict=True)
 
 
 def verify_profile(enrollment, settings):
@@ -63,8 +65,10 @@ def verify_existing(db, issuer, enrollment, settings, *, numbering=None):
     profile = enrollment.profile
     values = profile.model_dump(mode="json", exclude={"expected_version", "series", "verification_confirmed"})
     values["default_tax_rate"] = profile.default_tax_rate
+    differences = {key for key, value in values.items() if getattr(issuer, key) != value}
     if (not settings.matches_issuer(issuer) or issuer.provider_persona_id != enrollment.persona_id
-            or any(getattr(issuer, key) != value for key, value in values.items())):
+            or (differences and (enrollment.address_correction_from_version is None
+                                 or not differences <= {"address", "ubigeo"}))):
         raise ValueError("ENROLLMENT_ALREADY_CONFIGURED_DIFFERENTLY")
     rows = db.scalars(select(FiscalSeries).where(FiscalSeries.issuer_id == issuer.id,
         FiscalSeries.environment == "production", FiscalSeries.enabled.is_(True)))
@@ -73,10 +77,16 @@ def verify_existing(db, issuer, enrollment, settings, *, numbering=None):
         raise ValueError("ENROLLMENT_SERIES_MISMATCH")
     if numbering is not None and active != numbering:
         raise ValueError("ENROLLMENT_SERIES_MISMATCH")
+    if differences and issuer.version != enrollment.address_correction_from_version:
+        raise ValueError("ENROLLMENT_ADDRESS_VERSION_CONFLICT")
+    return bool(differences)
 
 
 def enroll(db, enrollment, settings, provider, *, apply):
     verify_profile(enrollment, settings)
+    if enrollment.address_correction_from_version is not None:
+        check_database(db.connection())
+        check_scope(db.connection(), allow_empty=False)
     business_query = select(Business).where(Business.id == enrollment.business_id,
         Business.slug == enrollment.business_slug, Business.status == "active")
     branch_query = select(Branch).where(Branch.id == enrollment.branch_id,
@@ -91,8 +101,21 @@ def enroll(db, enrollment, settings, provider, *, apply):
         issuer = issuer_for(db, user, lock=True)
         if issuer:
             # A subsequent deploy can see new local reservations. Never rewind or re-seed the series.
-            verify_existing(db, issuer, enrollment, settings)
+            if verify_existing(db, issuer, enrollment, settings):
+                issuer.address = enrollment.profile.address
+                issuer.ubigeo = enrollment.profile.ubigeo
+                issuer.version += 1
+                issuer.verified_at = utcnow()
+                db.add(FiscalTaxProfile(issuer_id=issuer.id, revision=issuer.version,
+                                        snapshot=profile_data(issuer), verified_by=user.user_id))
+                db.flush()
+                return "ADDRESS_CORRECTED_ISSUANCE_PAUSED"
             return "ALREADY_ENROLLED"
+    if enrollment.address_correction_from_version is not None:
+        if not apply and (issuer := issuer_for(db, user)):
+            changed = verify_existing(db, issuer, enrollment, settings)
+            return "ADDRESS_CORRECTION_VERIFIED" if changed else "ALREADY_ENROLLED"
+        raise ValueError("ENROLLMENT_ADDRESS_REQUIRES_EXISTING_ISSUER")
     floors = {(item.document_type, item.series): int(checked_numbering(provider, item)[0] or 0)
               for item in enrollment.profile.series}
     if any(enrollment.reviewed_last_numbers[series] != floor for (_, series), floor in floors.items()):
