@@ -37,6 +37,8 @@ En el despliegue completo, el navegador usa `/api/v1` en el dominio del piloto. 
 
 ### Verificación y alta con el despliegue de Render
 
+Render ejecuta `python -m scripts.isolated_pilot predeploy`. Con la emisión pausada aplica las migraciones y prepara el piloto. Con la emisión habilitada abre una transacción de solo lectura para verificar la base, el negocio, la sucursal y la revisión de Alembic. Si el código requiere una migración, el despliegue se detiene hasta que se pause la emisión y se aplique la migración.
+
 En el servicio `escalar-fiscal-piloto-api`, `python -m scripts.isolated_pilot migrate` admite dos operaciones mientras la emisión está pausada.
 
 - Para consultar la numeración, configurar `FISCAL_PILOT_VERIFY_SERIES=F901,B901`, sustituyendo los valores por las series elegidas de factura y boleta. La consulta tiene prioridad sobre un archivo de alta. Al completarse ambas consultas, el registro muestra el ambiente y los valores `lastNumber` y `suggestedNumber` de cada serie. Un `lastNumber` nulo indica ausencia de historial en APISUNAT. La exclusividad se coteja con los registros del restaurante.

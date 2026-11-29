@@ -1,9 +1,12 @@
 from types import SimpleNamespace
 from dataclasses import replace
 import json
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import func, select
 
 from app.database import SessionLocal
@@ -12,6 +15,44 @@ from app.fiscal.models import FiscalDocument, FiscalIssuer, FiscalJob, FiscalSer
 from app.fiscal.transport import ApiSunatClient, ProviderError
 from scripts.enroll_fiscal_pilot import Enrollment, enroll
 from scripts import isolated_pilot
+
+
+@pytest.mark.parametrize("issuing", [False, True])
+def test_predeploy_migrates_only_while_paused(monkeypatch, issuing):
+    settings = FiscalSettings(enabled=True, production_scope=(1, 1), production_issuance_enabled=issuing)
+    monkeypatch.setattr(FiscalSettings, "from_env", lambda: settings)
+    prepare = MagicMock()
+    monkeypatch.setattr(isolated_pilot, "prepare", prepare)
+    isolated_pilot.predeploy()
+    prepare.assert_called_once_with(migrate=not issuing)
+
+
+@pytest.mark.parametrize("revision_state", ["current", "outdated", "empty", "multiple"])
+def test_enabled_predeploy_checks_scope_and_single_head_read_only(monkeypatch, revision_state):
+    settings = FiscalSettings(enabled=True, production_scope=(1, 1), production_issuance_enabled=True)
+    monkeypatch.setattr(FiscalSettings, "from_env", lambda: settings)
+    engine = MagicMock()
+    engine.url.database = engine.url.username = isolated_pilot.DATABASE
+    monkeypatch.setattr(isolated_pilot, "engine", engine)
+    connection = engine.begin.return_value.__enter__.return_value
+    check_database, check_scope = MagicMock(), MagicMock()
+    monkeypatch.setattr(isolated_pilot, "check_database", check_database)
+    monkeypatch.setattr(isolated_pilot, "check_scope", check_scope)
+    head = ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
+    revisions = {"current": [head], "outdated": ["earlier"], "empty": [], "multiple": [head, "other"]}
+    connection.execute.return_value.scalars.return_value.all.return_value = revisions[revision_state]
+    if revision_state == "current":
+        assert isolated_pilot.predeploy() is None
+    else:
+        with pytest.raises(RuntimeError, match="PILOT_SCHEMA_UPGRADE_REQUIRED"):
+            isolated_pilot.predeploy()
+    assert [str(call.args[0]) for call in connection.execute.call_args_list] == [
+        "SET TRANSACTION READ ONLY", "SELECT version_num FROM alembic_version"]
+    check_database.assert_called_once_with(connection)
+    check_scope.assert_called_once_with(connection, allow_empty=False)
+    with pytest.raises(RuntimeError, match="PILOT_SCOPE_OR_PAUSE_REQUIRED"):
+        isolated_pilot.prepare(migrate=True)
+    engine.begin.assert_called_once()
 
 
 @pytest.fixture

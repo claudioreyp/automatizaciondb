@@ -1,4 +1,4 @@
-"""Migrate or serve the dedicated Render instance for the Escalar fiscal pilot."""
+"""Prepare and serve the dedicated Render instance for the Escalar fiscal pilot."""
 import argparse
 import json
 import os
@@ -6,6 +6,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
@@ -54,13 +55,15 @@ def prepare(*, migrate):
         raise RuntimeError("PILOT_DATABASE_MISMATCH")
     result = None
     with engine.begin() as connection:
+        if not migrate:
+            connection.execute(text("SET TRANSACTION READ ONLY"))
         check_database(connection)
         if migrate:
             connection.execute(text("SELECT pg_advisory_xact_lock(20615906523)"))
         check_scope(connection, allow_empty=migrate)
+        config = Config("alembic.ini")
         if migrate:
             fresh = not inspect(connection).has_table("businesses")
-            config = Config("alembic.ini")
             config.attributes["connection"] = connection
             command.upgrade(config, "head")
             if fresh:
@@ -75,15 +78,24 @@ def prepare(*, migrate):
             with Session(bind=connection) as session:
                 result = fiscal_setup(session, settings)
                 session.commit()
+        else:
+            head = ScriptDirectory.from_config(config).get_current_head()
+            revisions = connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
+            if not head or revisions != [head]:
+                raise RuntimeError("PILOT_SCHEMA_UPGRADE_REQUIRED")
     return result
+
+
+def predeploy():
+    return prepare(migrate=not FiscalSettings.from_env().production_issuance_enabled)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["migrate", "serve"])
+    parser.add_argument("action", choices=["predeploy", "migrate", "serve"])
     action = parser.parse_args().action
     try:
-        result = prepare(migrate=action == "migrate")
+        result = predeploy() if action == "predeploy" else prepare(migrate=action == "migrate")
     except Exception as exc:
         parser.exit(1, f"PILOT_PREPARATION_FAILED [{safe_error_code(exc)}]\n")
     if result is not None:
