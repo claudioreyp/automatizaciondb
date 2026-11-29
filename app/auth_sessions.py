@@ -73,9 +73,11 @@ def validate_provider_session(db, token: str, claims: dict, settings=None):
         with _lock:
             if _verified.get(key, 0) > now:
                 return
+        api_key = getattr(settings, "supabase_publishable_key", None) or settings.supabase_service_role_key
+        if not api_key:
+            raise HTTPException(503, "El servicio de acceso no esta configurado.")
         try:
-            headers = provider_headers()
-            headers["Authorization"] = f"Bearer {token}"
+            headers = {"apikey": api_key, "Authorization": f"Bearer {token}"}
             response = httpx.get(f"{url.rstrip('/')}/auth/v1/user", headers=headers, timeout=10)
         except httpx.HTTPError:
             raise HTTPException(503, "No se pudo comprobar tu sesion temporalmente.") from None

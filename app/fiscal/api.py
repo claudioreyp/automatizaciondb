@@ -18,7 +18,7 @@ from .security import CredentialVault, production_credentials
 from .transport import ApiSunatClient, ProviderError
 from .identity import IdentityInput, IdentityOutput, limit_lookups, lookup_dni
 from .padron import lookup_ruc
-from .sales_access import (SalesGrantInput, delegated_sales, fiscal_manager, list_grants,
+from .sales_access import (SalesGrantInput, can_manage_fiscal, can_sell, list_grants,
                            require_sale_access, set_grant)
 from .thermal_receipts import ThermalPreviewInput, thermal_pdf_response, thermal_preview_response
 
@@ -38,9 +38,10 @@ def fiscal_human(request: Request, user: AuthContext = Depends(get_current_user)
             service.fail("FISCAL_PILOT_UNAVAILABLE", "Facturación no disponible en esta sucursal.", 404)
     elif not request.client or request.client.host not in {"127.0.0.1", "::1"}:
         service.fail("FISCAL_LOOPBACK_ONLY", "La prueba fiscal está limitada a este equipo", 403)
+    paired = bool(user.staff_member_id and user.device_id)
     if (request.headers.get("X-Integration-Token") or request.headers.get("X-Dev-Auth")
-            or not user.staff_member_id or not user.device_id):
-        service.fail("FISCAL_HUMAN_PERMISSION_REQUIRED", "Se requiere un encargado autorizado mediante dispositivo y PIN", 403)
+            or not (paired or settings.production_scope and user.verified_account_session)):
+        service.fail("FISCAL_HUMAN_PERMISSION_REQUIRED", "Ingresa con una cuenta autorizada del POS.", 403)
     if not user.business_id or not user.branch_id:
         service.fail("FISCAL_SCOPE_REQUIRED", "Selecciona negocio y sucursal", 403)
     require_active_scope(db, user.business_id, user.branch_id)
@@ -49,13 +50,14 @@ def fiscal_human(request: Request, user: AuthContext = Depends(get_current_user)
 
 def fiscal_user(request: Request, user: AuthContext = Depends(get_current_user), db: Session = Depends(get_db)):
     fiscal_human(request, user, db)
-    if not fiscal_manager(user):
+    if not can_manage_fiscal(user):
         service.fail("FISCAL_HUMAN_PERMISSION_REQUIRED", "Se requiere un encargado autorizado mediante dispositivo y PIN", 403)
     return user
 
 
 def fiscal_sales_user(user: AuthContext = Depends(fiscal_human), db: Session = Depends(get_db)):
-    if not fiscal_manager(user) and not delegated_sales(db, user):
+    pilot = FiscalSettings.from_env().allows_scope(user.business_id, user.branch_id)
+    if not can_sell(db, user, pilot=pilot):
         service.fail("FISCAL_SALES_PERMISSION_REQUIRED", "No tienes permiso para emitir en esta sucursal", 403)
     return user
 
@@ -72,7 +74,7 @@ def identity_lookup(body: IdentityInput, response: Response,
     """Read-only suggestion for a complete document in an authorized settings or sale context."""
     response.headers["Cache-Control"] = "no-store"
     if body.usage == "issuer":
-        if not fiscal_manager(user):
+        if not can_manage_fiscal(user):
             service.fail("FISCAL_HUMAN_PERMISSION_REQUIRED", "Se requiere acceso a la configuración fiscal", 403)
     else:
         require_sale_access(db, user, body.order_id)
@@ -101,7 +103,9 @@ def sales_profile(user: AuthContext = Depends(fiscal_sales_user), db: Session = 
         issuer = None
     return {"configured": bool(issuer), "production_enabled": pilot_ready(settings, issuer),
             "production_preview_enabled": settings.matches_issuer(issuer), "issuer": {
-        "environment": issuer.environment, "tax_regime": issuer.tax_regime, "verified_at": issuer.verified_at
+        "environment": issuer.environment, "tax_regime": issuer.tax_regime, "verified_at": issuer.verified_at,
+        "series": [{"document_type": row.document_type, "series": row.series, "enabled": True}
+                   for row in db.scalars(active_sales_series(issuer))],
     } if issuer else None}
 
 
@@ -127,16 +131,20 @@ def pilot_ready(settings, issuer):
     return True
 
 
+def active_sales_series(issuer):
+    return select(FiscalSeries).where(
+        FiscalSeries.issuer_id == issuer.id, FiscalSeries.environment == issuer.environment,
+        FiscalSeries.ruc == issuer.ruc, FiscalSeries.enabled.is_(True),
+        FiscalSeries.document_type.in_(("01", "03"))).order_by(FiscalSeries.id)
+
+
 @router.post("/verify-connection")
 def verify_connection(user: AuthContext = Depends(fiscal_user), db: Session = Depends(get_db)):
     settings = FiscalSettings.from_env()
     issuer = service.issuer_for(db, user)
     if not settings.matches_issuer(issuer):
         service.fail("FISCAL_PILOT_SCOPE_MISMATCH", "Completa el alta del emisor de producción.", 409)
-    series = db.scalars(select(FiscalSeries).where(
-        FiscalSeries.issuer_id == issuer.id, FiscalSeries.environment == "production",
-        FiscalSeries.ruc == issuer.ruc, FiscalSeries.enabled.is_(True),
-        FiscalSeries.document_type.in_(("01", "03"))).order_by(FiscalSeries.id)).all()
+    series = db.scalars(active_sales_series(issuer)).all()
     if not series:
         service.fail("SERIES_CONFIGURATION_REQUIRED", "Falta conciliar la serie del piloto.", 409)
     try:
@@ -222,7 +230,7 @@ def create(body: DocumentInput, idempotency_key: str = Header(alias="Idempotency
 def documents(order_id: int | None = Query(default=None, gt=0), limit: int = Query(default=50, ge=1, le=100),
               offset: int = Query(default=0, ge=0), user: AuthContext = Depends(fiscal_sales_user), db: Session = Depends(get_db)):
     query = service.visible_documents(user)
-    if not fiscal_manager(user):
+    if not can_manage_fiscal(user):
         require_sale_access(db, user, order_id)
         query = query.where(FiscalDocument.document_type.in_(("01", "03")))
     if order_id:

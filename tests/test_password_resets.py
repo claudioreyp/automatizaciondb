@@ -168,6 +168,25 @@ def test_auth_outage_is_not_a_revocation(owner_account, monkeypatch):
         assert error.value.status_code == 503
 
 
+def test_own_session_accepts_public_key_without_admin_credentials(owner_account, monkeypatch):
+    settings = owner_account.settings
+    settings.supabase_service_role_key = None
+    settings.supabase_publishable_key = "public-test-key"
+    claims = {"sub": owner_account.subject, "session_id": str(uuid4())}
+
+    def get(url, *, headers, timeout):
+        assert url == "https://auth.example.test/auth/v1/user"
+        assert headers == {"apikey": "public-test-key", "Authorization": "Bearer user-session"}
+        return httpx.Response(200, json={"id": claims["sub"]})
+
+    monkeypatch.setattr(auth_sessions.httpx, "get", get)
+    with SessionLocal() as db:
+        auth_sessions.validate_provider_session(db, "user-session", claims, settings)
+    with pytest.raises(HTTPException) as error:
+        auth_sessions.provider_headers()
+    assert error.value.status_code == 503
+
+
 def test_malformed_provider_success_is_uncertain_not_a_second_write(client, owner_account, monkeypatch):
     calls = []
     def malformed(*args, **kwargs):

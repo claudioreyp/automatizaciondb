@@ -4,6 +4,10 @@ El piloto cubre boletas y facturas al contado en PEN para el RUC 20615906523, en
 
 ## Primer acceso al POS del piloto
 
+Si el titular ya tiene una cuenta de correo en el POS, el encargado autorizado puede abrir la consola privada del servicio y ejecutar `python -m scripts.bootstrap_pilot_owner --correo-existente` con la emisión pausada. Debe introducir el correo de esa cuenta y entregar el enlace privado al titular. En el dominio del piloto, el titular inicia sesión con su contraseña habitual y acepta el acceso a la sucursal. El enlace dura diez minutos y admite una aceptación. La API asocia la identidad autenticada a la sucursal del piloto. Este flujo requiere tener configurado Supabase Auth para el mismo proveedor en la web y la API del piloto.
+
+Si el enlace caducó, el encargado puede generar otro para el mismo correo. Si ya existe un dueño o una invitación de dueño para otro correo, la consola solicita revisar el alta existente.
+
 Después de migrar la base dedicada y configurar el dominio HTTPS del piloto en `POS_PUBLIC_BASE_URL`, abre la consola privada interactiva de su servicio API. Con la emisión pausada, ejecuta `python -m scripts.bootstrap_pilot_owner`. El dueño introduce sus nombres, apellidos y un PIN de cuatro dígitos. La terminal oculta el PIN durante las dos entradas.
 
 Abre el enlace que aparece en esa consola en el navegador donde el dueño usará el POS. El enlace vence en diez minutos y permite activar un dispositivo. Después, el dueño ingresa con su PIN y administra los accesos desde el POS. Si el primer enlace se pierde o vence antes de usarse, vuelve a ejecutar el comando con el mismo nombre y PIN. El enlace anterior caduca al crear el nuevo. Tras la primera activación se usan los controles habituales de dispositivos.

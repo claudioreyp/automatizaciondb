@@ -29,6 +29,7 @@ class Settings(BaseSettings):
         "https://panelempresa.vercel.app,https://panelclientes-k8wt.vercel.app"
     )
     supabase_url: str | None = None
+    supabase_publishable_key: str | None = None
     supabase_jwt_secret: str | None = None
     supabase_jwks_url: str | None = None
     supabase_service_role_key: str | None = None

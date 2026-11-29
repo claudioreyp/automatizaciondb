@@ -3,8 +3,12 @@ from dataclasses import replace
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app.api import restaurant_context
+from app.auth import AuthContext, get_current_user
 from app.database import SessionLocal
 from app.errors import CodedHTTPException
 from app.fiscal import api, service, worker
@@ -14,6 +18,9 @@ from app.fiscal.models import FiscalArtifact, FiscalDocument, FiscalJob, FiscalS
 from app.fiscal.schemas import DocumentInput
 from app.fiscal.security import production_credentials
 from app.fiscal.transport import ApiSunatClient, BillSubmission, ProviderError
+from app.fiscal.thermal_receipts import freeze_presentation
+from app.models import CashRegister, CashSession, Membership, Order, Payment
+from test_auth_tokens import clear_key_client_cache, signed_token
 from test_fiscal_core import actor, add_sale, preview_request, reserve, settings_body
 
 
@@ -71,6 +78,111 @@ def test_pilot_user_cannot_edit_issuer_or_add_notes(pilot, actor):
         profile = api.sales_profile(actor, db)
         assert not profile["configured"] and not profile["production_preview_enabled"]
         assert not db.scalar(select(FiscalJob.id))
+
+
+@pytest.mark.parametrize("role", ["owner", "administrator"])
+def test_verified_restaurant_account_can_review_without_pin(pilot, tenant, monkeypatch, signed_token, role):
+    settings, sale, _ = pilot
+    paused = replace(settings, production_issuance_enabled=False)
+    monkeypatch.setenv("FISCAL_PILOT_ENABLED", "true")
+    monkeypatch.setattr(FiscalSettings, "from_env", classmethod(lambda cls: paused))
+    business, branch = settings.production_scope
+    with SessionLocal.begin() as db:
+        db.add(Membership(auth_user_id="test-user", business_id=business, role=role, full_name="Nombre de la cuenta"))
+        db.add(Membership(auth_user_id="test-user", business_id=tenant["other_business_id"],
+                          role=role, full_name="Otro nombre"))
+    app = FastAPI()
+    app.get("/context")(restaurant_context)
+    app.include_router(api.router)
+    root = "/api/v1/fiscal"
+    headers = {"Authorization": f"Bearer {signed_token()}", "X-Business-Id": str(business)}
+    buyer = {"document_type": "RUC", "document_number": "20100070970", "name": "Cliente de muestra"}
+    intent = preview_request(sale, document_type="01", customer=buyer).model_dump(mode="json")
+    with TestClient(app, headers=headers) as client:
+        response = client.get("/context")
+        assert response.status_code == 200, response.text
+        context = response.json()
+        assert context["fiscal_sales_enabled"] and context["fiscal_pilot_branch_id"] == branch
+        assert not context.get("fiscal_management_enabled")
+        client.headers["X-Branch-Id"] = str(branch)
+        profile = client.get(root + "/sales-profile").json()
+        assert profile["production_preview_enabled"] and not profile["production_enabled"]
+        assert {row["series"] for row in profile["issuer"]["series"]} == {"B001", "F001"}
+        review = client.post(root + "/previews", json=intent)
+        assert review.status_code == 200 and review.json()["snapshot"]["total"] == "23.00"
+        assert client.get(root + "/sales-grants").status_code == 403
+        assert client.put(root + "/settings", json=settings_body().model_dump(mode="json")).status_code == 403
+        assert client.get(root + "/sales-profile", headers={"X-Dev-Auth": "unused"}).status_code == 403
+        assert client.get(root + "/sales-profile", headers={"X-Integration-Token": "unused"}).status_code == 403
+        assert client.get(root + "/sales-profile", headers={"X-Branch-Id": str(tenant["other_branch_id"])}).status_code == 403
+        other = {"X-Business-Id": str(tenant["other_business_id"]), "X-Branch-Id": str(tenant["other_branch_id"])}
+        assert not client.get("/context", headers=other).json().get("fiscal_pilot_enabled")
+        assert client.get(root + "/sales-profile", headers=other).status_code == 404
+    with SessionLocal() as db:
+        user = AuthContext("test-user", role, business, branch, verified_account_session=True)
+        seller = freeze_presentation(db, user, sale, "01")
+        assert seller["seller"] == "Nombre de la cuenta" and seller["staff_member_id"] is None
+        assert not db.scalar(select(FiscalDocument.id)) and not db.scalar(select(FiscalJob.id))
+
+
+@pytest.mark.parametrize("login", ["email", "pin"])
+def test_collection_role_is_limited_to_its_orders_and_registers(pilot, tenant, login):
+    settings, sale, _ = pilot
+    business, branch = settings.production_scope
+    cashier = AuthContext("cashier", "cashier", business, branch, staff_member_id=19,
+        verified_account_session=login == "email", device_id=2 if login == "pin" else None,
+        cash_register_ids=(tenant["register_id"],), roles=("cashier", "waiter"))
+    current = cashier
+    app = FastAPI()
+    app.include_router(api.router)
+    app.dependency_overrides[get_current_user] = lambda: current
+    root = "/api/v1/fiscal"
+    with TestClient(app) as client:
+        assert client.get(root + "/sales-profile").status_code == 200
+        assert client.get(root + "/settings").status_code == 403
+        assert client.get(root + "/documents", params={"order_id": sale}).status_code == 200
+        with SessionLocal.begin() as db:
+            other = CashRegister(business_id=business, branch_id=branch, name="Otra caja")
+            db.add(other)
+            db.flush()
+            db.get(Order, sale).checkout_register_id = other.id
+            other_id = other.id
+        assert client.get(root + "/documents", params={"order_id": sale}).status_code == 404
+        with SessionLocal.begin() as db:
+            db.get(Order, sale).checkout_register_id = None
+            period = CashSession(business_id=business, branch_id=branch, register_id=other_id, opened_by="test")
+            db.add(period)
+            db.flush()
+            db.scalar(select(Payment).where(Payment.order_id == sale)).cash_session_id = period.id
+        assert client.get(root + "/documents", params={"order_id": sale}).status_code == 404
+        current = replace(cashier, cash_register_ids=())
+        assert client.get(root + "/sales-profile").status_code == 403
+        for role in ("kitchen", "waiter", "dispatcher", "sales_analyst"):
+            current = replace(cashier, role=role, roles=(role,))
+            assert client.get(root + "/sales-profile").status_code == 403
+        current = replace(cashier, verified_account_session=False, device_id=None)
+        assert client.get(root + "/sales-profile", headers={"Authorization": "Bearer client-label"}).status_code == 403
+
+
+def test_platform_administrator_has_pilot_sales_only_in_selected_scope(pilot, tenant, monkeypatch, signed_token):
+    settings, sale, _ = pilot
+    business, branch = settings.production_scope
+    monkeypatch.setenv("FISCAL_PILOT_ENABLED", "true")
+    with SessionLocal.begin() as db:
+        db.add(Membership(auth_user_id="test-user", role="superadmin", full_name="Administrador de prueba"))
+    app = FastAPI()
+    app.get("/context")(restaurant_context)
+    app.include_router(api.router)
+    headers = {"Authorization": f"Bearer {signed_token()}"}
+    with TestClient(app, headers=headers) as client:
+        assert client.get("/api/v1/fiscal/sales-profile").status_code == 404
+        client.headers.update({"X-Business-Id": str(business), "X-Branch-Id": str(branch)})
+        assert client.get("/api/v1/fiscal/sales-profile").status_code == 200
+        assert client.get("/api/v1/fiscal/documents", params={"order_id": sale}).status_code == 200
+        assert client.get("/api/v1/fiscal/settings").status_code == 403
+        assert not client.get("/context", params={"business_id": tenant["other_business_id"]}).json().get("fiscal_pilot_enabled")
+        other = {"X-Business-Id": str(tenant["other_business_id"]), "X-Branch-Id": str(tenant["other_branch_id"])}
+        assert client.get("/api/v1/fiscal/sales-profile", headers=other).status_code == 404
 
 
 def test_paused_invoice_previews_paid_delivery_without_reserving_or_sending(pilot, actor, monkeypatch):

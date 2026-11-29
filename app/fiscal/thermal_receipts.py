@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import BranchSettings, Business, Payment, StaffMember
+from ..models import BranchSettings, Business, Membership, Payment, StaffMember
 from ..receipt_branding import MAX_LOGO_URL, normalized_logo, receipt_presentation
 from .artifacts import read_artifact
 from .config import FiscalSettings
@@ -31,13 +31,22 @@ class ThermalPreviewInput(BaseModel):
 
 
 def freeze_presentation(db, user, order_id, document_type):
-    if document_type not in {"01", "03"} or not user.staff_member_id:
+    if document_type not in {"01", "03"}:
         return None
-    staff = db.scalar(select(StaffMember).where(
-        StaffMember.id == user.staff_member_id, StaffMember.business_id == user.business_id))
-    if staff is None:
-        return None
-    seller = " ".join(word.strip() for word in (staff.first_name, staff.last_name) if word and word.strip())
+    seller = None
+    if user.staff_member_id:
+        staff = db.scalar(select(StaffMember).where(
+            StaffMember.id == user.staff_member_id, StaffMember.business_id == user.business_id))
+        if staff:
+            seller = " ".join(word.strip() for word in (staff.first_name, staff.last_name) if word and word.strip())
+    elif user.verified_account_session:
+        scope = ((Membership.business_id == user.business_id)
+                 & (Membership.branch_id.is_(None) | (Membership.branch_id == user.branch_id)))
+        if user.is_superadmin:
+            scope = Membership.role == "superadmin"
+        seller = db.scalar(select(Membership.full_name).where(Membership.auth_user_id == user.user_id,
+            Membership.active.is_(True), scope).order_by(Membership.branch_id.desc().nulls_last(), Membership.id).limit(1))
+        seller = (seller or "").strip()
     if not seller:
         return None
     settings = db.scalar(select(BranchSettings.printer_config).where(
@@ -48,7 +57,7 @@ def freeze_presentation(db, user, order_id, document_type):
     methods = {"cash": "Efectivo", "card": "Tarjeta", "yape": "Yape", "plin": "Plin",
                "transfer": "Transferencia", "bank_transfer": "Transferencia", "other": "Otro"}
     return {**receipt_presentation(db, user.business_id, user.branch_id, document_type),
-            "version": 1, "seller": seller, "staff_member_id": staff.id, "width": width,
+            "version": 1, "seller": seller, "staff_member_id": user.staff_member_id, "width": width,
             "payment_methods": [methods.get(method, method) for method in payments]}
 
 
