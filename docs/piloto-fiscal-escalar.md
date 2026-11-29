@@ -2,6 +2,12 @@
 
 El piloto cubre boletas y facturas al contado en PEN para el RUC 20615906523, en RMT. La empresa y sucursal se seleccionan en el servidor. El encargado ingresa con dispositivo y PIN. Desde el pedido pagado, revisa el tipo de comprobante, los datos del comprador, los impuestos y el total antes de confirmar.
 
+## Primer acceso al POS del piloto
+
+Después de migrar la base dedicada y configurar el dominio HTTPS del piloto en `POS_PUBLIC_BASE_URL`, abre la consola privada interactiva de su servicio API. Con la emisión pausada, ejecuta `python -m scripts.bootstrap_pilot_owner`. El dueño introduce sus nombres, apellidos y un PIN de cuatro dígitos. La terminal oculta el PIN durante las dos entradas.
+
+Abre el enlace que aparece en esa consola en el navegador donde el dueño usará el POS. El enlace vence en diez minutos y permite activar un dispositivo. Después, el dueño ingresa con su PIN y administra los accesos desde el POS. Si el primer enlace se pierde o vence antes de usarse, vuelve a ejecutar el comando con el mismo nombre y PIN. El enlace anterior caduca al crear el nuevo. Tras la primera activación se usan los controles habituales de dispositivos.
+
 ## Alta del emisor
 
 ### Instalación aislada
@@ -30,6 +36,16 @@ La confirmación reserva la cobertura de la venta, el correlativo y el trabajo e
 La aceptación llega en una consulta posterior a APISUNAT. La descarga del XML, CDR y PDF puede tardar más. Los binarios de producción y sus hashes se guardan en PostgreSQL. Los tickets térmicos de documentos aceptados reproducen el vendedor registrado al emitir, el folio, la leyenda y la dirección de consulta. Si los archivos no concuerdan, revisar el PDF original. [Estados y archivos](https://docs.apisunat.com/api-rest/documents) · [Consulta pública](https://apisunat.com/buscar)
 
 ## Pausa, restauración y reversión
+
+### Retirada del piloto al integrar la facturación en el POS operativo
+
+El alojamiento separado se conserva únicamente durante las pruebas. Al iniciar el paso al POS definitivo, el responsable del despliegue abre esta tarea y la cierra cuando se han retirado ambos recursos temporales de Render:
+
+1. Pausar nuevas emisiones en el piloto. Identificar cada venta, reserva y trabajo pendiente, conciliar con APISUNAT y resolver cualquier envío de resultado desconocido antes de habilitar otro emisor para la misma operación.
+2. Conservar una copia privada de la base, XML, CDR, PDF e historial. Verificar su restauración, los conteos y el acceso a los archivos. Registrar la última numeración utilizada por cada serie y cotejarla con APISUNAT.
+3. Comprobar el acceso, descarga de comprobantes y numeración en el sistema definitivo. Mantener un solo proceso que reserve y envíe por cada serie. Realizar esta transición durante el despliegue autorizado.
+4. Retirar el Blueprint temporal y sus recursos identificados: servicio `escalar-fiscal-piloto-api` (`srv-dc671aqjnfac73dshi3g`) y PostgreSQL `escalar-fiscal-piloto-db` (`dpg-dc670vijnfac73dsg9n0-a`). Antes de la eliminación definitiva de la base, presentar al titular la copia restaurada, el resultado de la conciliación y los dos nombres a retirar. La credencial exclusiva se retira cuando hayan terminado las consultas que la requieran. Cerrar también el acceso web temporal.
+5. Verificar en Render que esos dos identificadores están retirados, anotar la hora de baja y comprobar en Usage/Billing el fin del consumo incremental del piloto. La última liquidación puede incluir el tiempo previo a la baja. El servicio operativo `escalar-ai-pos-api` queda fuera de esta operación. [Facturación de Render](https://render.com/docs/faq)
 
 Pausar nuevas emisiones con `FISCAL_PILOT_ISSUANCE_ENABLED=false` y mantener `FISCAL_PILOT_ENABLED=true` para que continúen seguimiento y descarga. Inspeccionar los trabajos en revisión antes de habilitar nuevamente el envío. Tras restaurar PostgreSQL, arrancar siempre con la emisión pausada, comprobar los estados y cotejar las dos series con APISUNAT y con los registros posteriores al respaldo. Un documento de resultado incierto requiere conciliación humana.
 
