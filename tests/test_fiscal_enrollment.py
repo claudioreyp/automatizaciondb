@@ -1,12 +1,17 @@
 from types import SimpleNamespace
+from dataclasses import replace
+import json
 
+import httpx
 import pytest
 from sqlalchemy import func, select
 
 from app.database import SessionLocal
 from app.fiscal.config import FiscalSettings, PILOT_RUC
-from app.fiscal.models import FiscalIssuer, FiscalSeries, FiscalTaxProfile
+from app.fiscal.models import FiscalDocument, FiscalIssuer, FiscalJob, FiscalSeries, FiscalTaxProfile
+from app.fiscal.transport import ApiSunatClient, ProviderError
 from scripts.enroll_fiscal_pilot import Enrollment, enroll
+from scripts import isolated_pilot
 
 
 @pytest.fixture
@@ -56,3 +61,83 @@ def test_wrong_branch_does_not_contact_provider(candidate):
     provider.check_connection = lambda *args: pytest.fail("No provider calls outside the selected scope")
     with SessionLocal.begin() as db, pytest.raises(ValueError, match="POS_SCOPE_MISMATCH"):
         enroll(db, record, settings, provider, apply=True)
+
+
+@pytest.fixture
+def deployment(candidate, monkeypatch, tmp_path):
+    record, settings, _ = candidate
+    assert settings.production_scope == (1, 1)
+    path = tmp_path / "private-profile.json"
+    monkeypatch.setattr(isolated_pilot, "PROFILE_FILE", path)
+    monkeypatch.delenv("FISCAL_PILOT_VERIFY_SERIES", raising=False)
+    monkeypatch.setenv("FISCAL_PILOT_PERSONA_ID", record.persona_id)
+    monkeypatch.setenv("FISCAL_PILOT_PERSONA_TOKEN", "PRD_fixture_for_local_mock_only")
+    requests = []
+    def reply(request):
+        requests.append(request.url.path)
+        assert request.url.path == "/personas/lastDocument"
+        body = json.loads(request.content)
+        last = "00000004" if body["type"] == "01" else None
+        return httpx.Response(200, json={"production": True, "personaId": body["personaId"],
+            "type": body["type"], "serie": body["serie"], "lastNumber": last,
+            "suggestedNumber": "00000005" if last else "00000001", "privateExtra": "must_not_be_logged"})
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        monkeypatch.setattr(isolated_pilot, "ApiSunatClient",
+            lambda credentials, settings: ApiSunatClient(credentials, settings=settings, client=client))
+        yield record, settings, path, requests
+
+
+def test_predeploy_skips_absent_file_or_checks_two_series_without_enrollment(deployment, monkeypatch):
+    record, settings, path, requests = deployment
+    with SessionLocal.begin() as db:
+        assert isolated_pilot.fiscal_setup(db, settings) is None
+        assert not requests
+        monkeypatch.setenv("FISCAL_PILOT_VERIFY_SERIES", "F901,B901")
+        path.write_text(record.model_dump_json(), encoding="utf-8")
+        evidence = json.loads(isolated_pilot.fiscal_setup(db, settings))
+        assert evidence == {"environment": "production", "numbering": [
+            {"series": "F901", "lastNumber": "00000004", "suggestedNumber": "00000005"},
+            {"series": "B901", "lastNumber": None, "suggestedNumber": "00000001"}]}
+        assert requests == ["/personas/lastDocument"] * 2
+        assert db.scalar(select(FiscalIssuer.id)) is None and db.scalar(select(FiscalSeries.id)) is None
+        with pytest.raises(ValueError, match="PAUSE_REQUIRED"):
+            isolated_pilot.fiscal_setup(db, replace(settings, production_issuance_enabled=True))
+        assert len(requests) == 2
+
+
+@pytest.mark.parametrize("verification", [None, "off"])
+def test_predeploy_enrolls_once_and_checks_profile_without_touching_reservations(deployment, monkeypatch, verification):
+    record, settings, path, requests = deployment
+    if verification:
+        monkeypatch.setenv("FISCAL_PILOT_VERIFY_SERIES", verification)
+    path.write_text(record.model_dump_json(), encoding="utf-8")
+    with SessionLocal.begin() as db:
+        assert isolated_pilot.fiscal_setup(db, settings) == "ENROLLED_ISSUANCE_PAUSED"
+        invoice_series = db.scalar(select(FiscalSeries).where(FiscalSeries.document_type == "01"))
+        assert invoice_series.last_number == 4
+        invoice_series.last_number = 6
+    with SessionLocal.begin() as db:
+        assert isolated_pilot.fiscal_setup(db, settings) == "ALREADY_ENROLLED"
+        assert db.scalar(select(FiscalSeries.last_number).where(FiscalSeries.document_type == "01")) == 6
+        assert db.scalar(select(func.count()).select_from(FiscalTaxProfile)) == 1
+        assert db.scalar(select(FiscalDocument.id)) is None and db.scalar(select(FiscalJob.id)) is None
+        record.profile.address = "Otra dirección"
+        path.write_text(record.model_dump_json(), encoding="utf-8")
+        with pytest.raises(ValueError, match="CONFIGURED_DIFFERENTLY"):
+            isolated_pilot.fiscal_setup(db, settings)
+        assert len(requests) == 2
+
+
+def test_predeploy_failing_second_lookup_leaves_ledger_empty(deployment, monkeypatch, capsys):
+    record, settings, path, _ = deployment
+    path.write_text(record.model_dump_json(), encoding="utf-8")
+    def fail_series(self, kind, series):
+        if kind == "01":
+            return {"lastNumber": "00000004", "suggestedNumber": "00000005"}
+        raise ProviderError("PROVIDER_IDENTITY_MISMATCH", provider_response={"personaToken": "must_not_be_logged"})
+    monkeypatch.setattr(ApiSunatClient, "check_connection", fail_series)
+    with pytest.raises(ProviderError), SessionLocal.begin() as db:
+        isolated_pilot.fiscal_setup(db, settings)
+    with SessionLocal.begin() as db:
+        assert db.scalar(select(FiscalIssuer.id)) is None and db.scalar(select(FiscalSeries.id)) is None
+    assert "must_not_be_logged" not in str(capsys.readouterr())

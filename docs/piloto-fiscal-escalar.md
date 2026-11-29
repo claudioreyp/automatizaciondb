@@ -29,6 +29,13 @@ En el despliegue completo, el navegador usa `/api/v1` en el dominio del piloto. 
 7. En Ajustes → SUNAT, comprobar la conexión y conceder el permiso fiscal al cajero correspondiente. Mantener la emisión pausada durante la revisión de la primera venta real. En el pedido totalmente cobrado, con delivery final, abrir la vista previa y revisar el RUC del cliente, los productos, el servicio de entrega, la base, el IGV y el total. Se puede volver a abrir esta vista sin consumir un correlativo.
 8. Antes de activar `FISCAL_PILOT_ISSUANCE_ENABLED=true`, comprobar los trabajos pendientes, las series exclusivas y la credencial de reemplazo. Esperar la aprobación expresa del encargado sobre la venta revisada. Una vez habilitado el envío, volver a abrir la vista previa y confirmar el comprobante desde ese pedido.
 
+### Verificación y alta con el despliegue de Render
+
+En el servicio `escalar-fiscal-piloto-api`, `python -m scripts.isolated_pilot migrate` admite dos operaciones mientras la emisión está pausada.
+
+- Para consultar la numeración, configurar `FISCAL_PILOT_VERIFY_SERIES=F901,B901`, sustituyendo los valores por las series elegidas de factura y boleta. La consulta tiene prioridad sobre un archivo de alta. Al completarse ambas consultas, el registro muestra el ambiente y los valores `lastNumber` y `suggestedNumber` de cada serie. Un `lastNumber` nulo indica ausencia de historial en APISUNAT. La exclusividad se coteja con los registros del restaurante.
+- Para registrar el perfil revisado del paso 5, configurar `FISCAL_PILOT_VERIFY_SERIES=off` o retirar la variable y montar el archivo privado de Render `perfil-piloto.json` en `/etc/secrets`. La primera alta verifica ambas series e inscribe el perfil en una transacción. Tras el resultado `ENROLLED_ISSUANCE_PAUSED`, retirar el archivo. Repetir el despliegue con el mismo perfil conserva los correlativos y la revisión originales. Con el archivo ausente y la consulta desactivada, el despliegue omite esta operación fiscal.
+
 ## Seguimiento y archivos
 
 La confirmación reserva la cobertura de la venta, el correlativo y el trabajo en PostgreSQL. El proceso web aloja un trabajador que reclama trabajos con bloqueo y vencimiento. Ante una respuesta perdida conserva el correlativo, consulta el resultado y deja la operación en revisión si no puede identificar el documento. Un reintento de pantalla debe usar la misma operación.

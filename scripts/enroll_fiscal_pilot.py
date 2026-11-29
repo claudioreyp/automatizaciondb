@@ -51,12 +51,28 @@ def verify_profile(enrollment, settings):
         raise ValueError("ENROLLMENT_REQUIRES_REVIEWED_NUMBERING")
 
 
-def numbering_floor(provider, item):
+def checked_numbering(provider, item):
     answer = provider.check_connection(item.document_type, item.series)
     previous = int(answer["lastNumber"] or 0)
     if previous >= 99999999 or int(answer["suggestedNumber"]) != previous + 1:
         raise ValueError("ENROLLMENT_NUMBERING_CONFLICT")
-    return previous
+    return answer["lastNumber"], answer["suggestedNumber"]
+
+
+def verify_existing(db, issuer, enrollment, settings, *, numbering=None):
+    profile = enrollment.profile
+    values = profile.model_dump(mode="json", exclude={"expected_version", "series", "verification_confirmed"})
+    values["default_tax_rate"] = profile.default_tax_rate
+    if (not settings.matches_issuer(issuer) or issuer.provider_persona_id != enrollment.persona_id
+            or any(getattr(issuer, key) != value for key, value in values.items())):
+        raise ValueError("ENROLLMENT_ALREADY_CONFIGURED_DIFFERENTLY")
+    rows = db.scalars(select(FiscalSeries).where(FiscalSeries.issuer_id == issuer.id,
+        FiscalSeries.environment == "production", FiscalSeries.enabled.is_(True)))
+    active = {(row.document_type, row.series): row.last_number for row in rows}
+    if set(active) != {(item.document_type, item.series) for item in profile.series}:
+        raise ValueError("ENROLLMENT_SERIES_MISMATCH")
+    if numbering is not None and active != numbering:
+        raise ValueError("ENROLLMENT_SERIES_MISMATCH")
 
 
 def enroll(db, enrollment, settings, provider, *, apply):
@@ -70,7 +86,14 @@ def enroll(db, enrollment, settings, provider, *, apply):
     branch = db.scalar(branch_query)
     if not business or not branch or business.currency != "PEN" or business.country_code != "PE":
         raise ValueError("ENROLLMENT_POS_SCOPE_MISMATCH")
-    floors = {(item.document_type, item.series): numbering_floor(provider, item)
+    user = AuthContext("operator:" + enrollment.verified_by, "owner", business.id, branch.id)
+    if apply:
+        issuer = issuer_for(db, user, lock=True)
+        if issuer:
+            # A subsequent deploy can see new local reservations. Never rewind or re-seed the series.
+            verify_existing(db, issuer, enrollment, settings)
+            return "ALREADY_ENROLLED"
+    floors = {(item.document_type, item.series): int(checked_numbering(provider, item)[0] or 0)
               for item in enrollment.profile.series}
     if any(enrollment.reviewed_last_numbers[series] != floor for (_, series), floor in floors.items()):
         raise ValueError("ENROLLMENT_PROVIDER_DIFFERS_FROM_ISSUER_RECORDS")
@@ -78,16 +101,10 @@ def enroll(db, enrollment, settings, provider, *, apply):
     if apply and (not db.scalar(business_query.with_for_update())
                   or not db.scalar(branch_query.with_for_update())):
         raise ValueError("ENROLLMENT_POS_SCOPE_MISMATCH")
-    user = AuthContext("operator:" + enrollment.verified_by, "owner", business.id, branch.id)
+    # Another enrollment may have completed while these read-only provider queries ran.
     issuer = issuer_for(db, user, lock=apply)
     if issuer:
-        if not settings.matches_issuer(issuer) or issuer.provider_persona_id != enrollment.persona_id:
-            raise ValueError("ENROLLMENT_ALREADY_CONFIGURED_DIFFERENTLY")
-        rows = db.scalars(select(FiscalSeries).where(FiscalSeries.issuer_id == issuer.id,
-            FiscalSeries.environment == "production", FiscalSeries.enabled.is_(True)))
-        existing = {(row.document_type, row.series): row.last_number for row in rows}
-        if existing != floors:
-            raise ValueError("ENROLLMENT_SERIES_MISMATCH")
+        verify_existing(db, issuer, enrollment, settings, numbering=None if apply else floors)
         return "ALREADY_ENROLLED"
     if not apply:
         return "SCOPE_AND_NUMBERING_VERIFIED"
@@ -98,6 +115,16 @@ def enroll(db, enrollment, settings, provider, *, apply):
         row.last_number = floors[(row.document_type, row.series)]
     db.flush()
     return "ENROLLED_ISSUANCE_PAUSED"
+
+
+def safe_error_code(exc):
+    code = getattr(exc, "code", None)
+    if not code and type(exc) in (ValueError, RuntimeError) and exc.args:
+        code = exc.args[0]
+    if (isinstance(code, str) and code.startswith(("PILOT_", "ENROLLMENT_", "PROVIDER_", "FISCAL_", "INVALID_"))
+            and len(code) < 80 and code.isascii() and code.replace("_", "").isalnum() and code.isupper()):
+        return code
+    return type(exc).__name__
 
 
 def main():
@@ -120,9 +147,7 @@ def main():
         print(result)
     except Exception as exc:
         # The public failure code is useful; SQL and Pydantic error text can contain data.
-        code = getattr(exc, "code", None) or (exc.args[0] if type(exc) is ValueError and exc.args else None)
-        safe_code = code if isinstance(code, str) and code.replace("_", "").isalnum() and code.isupper() and len(code) < 80 else type(exc).__name__
-        parser.exit(1, f"ENROLLMENT_FAILED [{safe_code}]\n")
+        parser.exit(1, f"ENROLLMENT_FAILED [{safe_error_code(exc)}]\n")
 
 
 if __name__ == "__main__":
