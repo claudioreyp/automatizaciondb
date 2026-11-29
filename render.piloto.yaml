@@ -41,7 +41,9 @@ services:
       - key: FISCAL_PILOT_ENABLED
         value: "true"
       - key: FISCAL_PILOT_ISSUANCE_ENABLED
-        value: "false"
+        sync: false
+      - key: FISCAL_PILOT_LINK_KEY
+        generateValue: true
       - key: FISCAL_PILOT_BUSINESS_ID
         value: "1"
       - key: FISCAL_PILOT_BRANCH_ID
