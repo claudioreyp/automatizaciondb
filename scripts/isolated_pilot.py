@@ -6,11 +6,12 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect, select, text
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from app.database import engine
 from app.fiscal.config import FiscalSettings
+from app.fiscal.pilot_scope import BRANCH_SLUG, BUSINESS_SLUG, DATABASE, check_database, check_scope
 from app.fiscal.schemas import SeriesInput
 from app.fiscal.security import production_credentials
 from app.fiscal.transport import ApiSunatClient
@@ -18,22 +19,7 @@ from app.models import Branch, Business
 from scripts.enroll_fiscal_pilot import Enrollment, checked_numbering, enroll, safe_error_code
 
 
-DATABASE = "escalar_fiscal_piloto"
-BUSINESS_SLUG = "escalar-fiscal-piloto"
-BRANCH_SLUG = "principal"
 PROFILE_FILE = Path("/etc/secrets/perfil-piloto.json")
-
-
-def check_scope(connection, *, allow_empty):
-    tables = set(inspect(connection).get_table_names())
-    if not tables and allow_empty:
-        return
-    if not {"businesses", "branches", "alembic_version"}.issubset(tables):
-        raise RuntimeError("PILOT_SCHEMA_UNRECOGNIZED")
-    businesses = list(connection.execute(select(Business.id, Business.slug)))
-    branches = list(connection.execute(select(Branch.id, Branch.business_id, Branch.slug)))
-    if businesses != [(1, BUSINESS_SLUG)] or branches != [(1, 1, BRANCH_SLUG)]:
-        raise RuntimeError("PILOT_TENANT_MISMATCH")
 
 
 def fiscal_setup(db, settings):
@@ -68,8 +54,7 @@ def prepare(*, migrate):
         raise RuntimeError("PILOT_DATABASE_MISMATCH")
     result = None
     with engine.begin() as connection:
-        if tuple(connection.execute(text("SELECT current_database(), session_user")).one()) != (DATABASE, DATABASE):
-            raise RuntimeError("PILOT_DATABASE_MISMATCH")
+        check_database(connection)
         if migrate:
             connection.execute(text("SELECT pg_advisory_xact_lock(20615906523)"))
         check_scope(connection, allow_empty=migrate)

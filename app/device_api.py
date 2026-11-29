@@ -76,23 +76,38 @@ def device_audit(db, user, device, action):
           branch_id=device.branch_id, actor_display_name=actor_display_name(db, user) if user else "Dispositivo")
 
 
+def recover_pairing_link(db, scope, key, business_id, signature):
+    previous = saved_attempt(db, scope, key, business_id, signature)
+    if not previous:
+        return None
+    device = db.get(PairedDevice, previous["id"])
+    if (not device or not device.active or device.paired_at or device.pairing_code_hash != digest(previous["token"])
+            or aware(device.pairing_expires_at) <= utcnow()):
+        raise HTTPException(410, "El enlace ya no está disponible. Genera uno nuevo")
+    return link_result(device, previous["token"])
+
+
 @router.post("/settings/devices/pairing-links")
 def create_link(payload: PairingCreate, response: Response, idempotency_key: str | None = Header(None), user: AuthContext = Depends(get_current_user), db: Session = Depends(get_db)):
+    return create_pairing_link(payload, response, idempotency_key, user, db)
+
+
+def create_pairing_link(payload, response, idempotency_key, user, db, *, expires_by=None):
     response.headers["Cache-Control"] = "no-store"
     branch = scoped_branch(db, user, payload.branch_id)
     require_settings_permission(db, user, branch.business_id, "members")
     lock_staff_business(db, branch.business_id)
     key, scope = _key(idempotency_key), f"device.link.{branch.id}.{user.user_id}"
     signature = signed_fingerprint(payload.model_dump())
-    previous = saved_attempt(db, scope, key, branch.business_id, signature)
+    previous = recover_pairing_link(db, scope, key, branch.business_id, signature)
     if previous:
-        device = db.get(PairedDevice, previous["id"])
-        if not device or not device.active or device.paired_at or device.pairing_code_hash != digest(previous["token"]) or aware(device.pairing_expires_at) <= utcnow():
-            raise HTTPException(410, "El enlace ya no está disponible. Genera uno nuevo")
-        return link_result(device, previous["token"])
+        return previous
     token = secrets.token_urlsafe(40)
+    expires_at = utcnow() + timedelta(minutes=10)
+    if expires_by:
+        expires_at = min(expires_at, aware(expires_by))
     device = PairedDevice(business_id=branch.business_id, branch_id=branch.id, name="Dispositivo pendiente",
-                          pairing_code_hash=digest(token), pairing_expires_at=utcnow() + timedelta(minutes=10))
+                          pairing_code_hash=digest(token), pairing_expires_at=expires_at)
     db.add(device)
     db.flush()
     result = link_result(device, token)

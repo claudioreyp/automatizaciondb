@@ -4,6 +4,8 @@ El piloto cubre boletas y facturas al contado en PEN para el RUC 20615906523, en
 
 ## Primer acceso al POS del piloto
 
+Para que el primer titular elija su PIN en el POS, el encargado autorizado abre la consola privada interactiva de la API del piloto. Con la emisión pausada, ejecuta `python -m scripts.bootstrap_pilot_owner --enlace-pos` y entrega el enlace directamente al titular por un canal privado. El enlace dura diez minutos. El titular abre el enlace en el navegador que usará para el POS, introduce sus nombres, apellidos y PIN de cuatro dígitos, y continúa a **Activar acceso por PIN** para vincular su dispositivo. Después entra con el PIN que eligió. El comando requiere que el piloto esté disponible para un primer acceso. Si ya tiene titular, dispositivo activo o invitación pendiente, el encargado revisa el acceso existente.
+
 Si el titular ya tiene una cuenta de correo en el POS, el encargado autorizado puede abrir la consola privada del servicio y ejecutar `python -m scripts.bootstrap_pilot_owner --correo-existente` con la emisión pausada. Debe introducir el correo de esa cuenta y entregar el enlace privado al titular. En el dominio del piloto, el titular inicia sesión con su contraseña habitual y acepta el acceso a la sucursal. El enlace dura diez minutos y admite una aceptación. La API asocia la identidad autenticada a la sucursal del piloto. Este flujo requiere tener configurado Supabase Auth para el mismo proveedor en la web y la API del piloto.
 
 Si el enlace caducó, el encargado puede generar otro para el mismo correo. Si ya existe un dueño o una invitación de dueño para otro correo, la consola solicita revisar el alta existente.

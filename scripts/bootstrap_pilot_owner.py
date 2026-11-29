@@ -16,11 +16,11 @@ from app.config import get_settings
 from app.database import SessionLocal
 from app.device_api import PairingCreate, create_link
 from app.fiscal.config import FiscalSettings
+from app.fiscal.pilot_owner import first_access_link, new_pin_owner, reserved_invite
+from app.fiscal.pilot_scope import POS_ORIGIN
 from app.models import Business, Invitation, Membership, PairedDevice, StaffMember, StaffMemberRole, utcnow
 from app.schemas import InvitationCreate, StaffMemberCreate
-from app.services import audit
-from app.settings_service import lock_staff_business, replace_staff_access, staff_roles, verify_pin_hash
-from app.staff_pin import assign_pin
+from app.settings_service import lock_staff_business, staff_roles, verify_pin_hash
 from scripts.isolated_pilot import check_scope, prepare
 
 
@@ -37,11 +37,11 @@ def existing_account_link(db, email):
     if len(request.email) > 240:
         raise ValueError("PILOT_EMAIL_TOO_LONG")
     origin = (get_settings().pos_public_base_url or "").rstrip("/")
-    if origin != "https://escalar-fiscal-piloto.vercel.app":
+    if origin != POS_ORIGIN:
         raise ValueError("PILOT_PRIVATE_LINK_ORIGIN_MISMATCH")
     # A device owner and a mail owner might be different people. Reconcile such
     # accounts separately instead of silently introducing a second owner.
-    if (email_owner_exists(db)
+    if (reserved_invite(db) or email_owner_exists(db)
             or db.scalar(select(StaffMemberRole.staff_member_id).where(StaffMemberRole.role == "owner").limit(1))
             or db.scalar(select(StaffMember.id).where(func.lower(StaffMember.email) == request.email).limit(1))
             or db.scalar(select(Membership.id).where(func.lower(Membership.email) == request.email).limit(1))):
@@ -64,7 +64,7 @@ def initial_link(db, person):
     check_scope(db.connection(), allow_empty=False)
     if db.scalar(select(PairedDevice.id).where(PairedDevice.paired_at.is_not(None)).limit(1)):
         raise ValueError("PILOT_DEVICE_ALREADY_ACTIVATED")
-    if email_owner_exists(db) or db.scalar(select(Invitation.id).where(
+    if reserved_invite(db) or email_owner_exists(db) or db.scalar(select(Invitation.id).where(
         Invitation.role == "owner", Invitation.status == "pending"
     ).limit(1)):
         raise ValueError("PILOT_OWNER_ALREADY_EXISTS")
@@ -81,13 +81,7 @@ def initial_link(db, person):
             pending.active, pending.archived_at = False, utcnow()
             pending.pairing_code_hash = pending.pairing_expires_at = None
     else:
-        member = StaffMember(business_id=1, first_name=person.first_name, last_name=person.last_name)
-        assign_pin(db, member, pin)
-        db.add(member)
-        db.flush()
-        replace_staff_access(db, member, roles=["owner"], branch_ids=[1])
-        audit(db, None, "pilot.owner.created", "staff_member", member.id, 1, branch_id=1,
-              actor_display_name="Consola privada del piloto")
+        member = new_pin_owner(db, person.first_name, person.last_name, pin)
     db.flush()
     actor = AuthContext(f"staff:{member.id}", "owner", 1, 1, staff_member_id=member.id)
     # The standard pairing flow commits the owner, permissions, device and audit together.
@@ -98,13 +92,18 @@ def main(argv=None):
     if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
         raise SystemExit("Abre una consola privada interactiva del piloto.")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--correo-existente", action="store_true", help="Invitar al titular con su cuenta actual del POS")
+    method = parser.add_mutually_exclusive_group()
+    method.add_argument("--correo-existente", action="store_true", help="Invitar al titular con su cuenta actual del POS")
+    method.add_argument("--enlace-pos", action="store_true", help="Invitar al primer titular a elegir su PIN en el POS")
     options = parser.parse_args(argv)
     try:
         prepare(migrate=False)
         if FiscalSettings.from_env().production_issuance_enabled:
             raise SystemExit("Pausa la emisión antes de configurar el acceso inicial.")
-        if options.correo_existente:
+        if options.enlace_pos:
+            with SessionLocal() as db:
+                url = first_access_link(db)
+        elif options.correo_existente:
             email = input("Correo existente del dueño autorizado en el POS: ")
             with SessionLocal() as db:
                 url = existing_account_link(db, email)

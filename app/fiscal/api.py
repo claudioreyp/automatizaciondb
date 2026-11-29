@@ -18,6 +18,7 @@ from .security import CredentialVault, production_credentials
 from .transport import ApiSunatClient, ProviderError
 from .identity import IdentityInput, IdentityOutput, limit_lookups, lookup_dni
 from .padron import lookup_ruc
+from .pilot_owner import router as first_access_router
 from .sales_access import (SalesGrantInput, can_manage_fiscal, can_sell, list_grants,
                            require_sale_access, set_grant)
 from .thermal_receipts import ThermalPreviewInput, thermal_pdf_response, thermal_preview_response
@@ -26,6 +27,7 @@ router = APIRouter(prefix="/api/v1/fiscal", tags=["Facturación electrónica del
     status: {"model": FiscalError, "description": description} for status, description in (
         (403, "Personal, ámbito o ambiente no autorizado"), (404, "Recurso no disponible en la sucursal"),
         (409, "Estado, versión o idempotencia en conflicto"), (503, "Servicio fiscal temporalmente no disponible"))})
+router.include_router(first_access_router)
 
 
 def fiscal_human(request: Request, user: AuthContext = Depends(get_current_user),
