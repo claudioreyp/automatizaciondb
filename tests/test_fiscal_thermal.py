@@ -1,11 +1,13 @@
 """Offline thermal copies, one-time cashier/branding snapshot and original-file fallback."""
 from dataclasses import replace
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 from shutil import which
 from subprocess import run
+from threading import Event
 from types import SimpleNamespace
 from zipfile import ZipFile
 from xml.etree import ElementTree
@@ -22,7 +24,7 @@ from app.database import SessionLocal
 from app.errors import CodedHTTPException
 from app.fiscal.artifacts import ArtifactStore
 from app.fiscal import worker
-from app.fiscal.models import FiscalArtifact, FiscalDocument, FiscalEvent
+from app.fiscal.models import FiscalArtifact, FiscalAttempt, FiscalDocument, FiscalEvent, FiscalIssuer, FiscalJob
 from app.fiscal.transport import ProviderError
 from app.fiscal.service import create_document, serialize_document, save_settings
 from app.fiscal.thermal_pdf import render_receipt
@@ -309,14 +311,21 @@ def test_accepted_ticket_prints_before_a4_a5_or_cdr_and_reuses_archives(accepted
     alternate = "ticket80mm" if width == 58 else "ticket58mm"
     calls, checks = [], []
     metadata = {"status": "ACEPTADO", "fileName": filename, "xml": "xml"}
+    xml_started, preferred_started = Event(), Event()
 
     def download(kind, **kwargs):
         calls.append(kind)
+        if kind == "xml":
+            xml_started.set()
+            assert preferred_started.wait(3), "XML and the first ticket must download concurrently"
         return xml if kind == "xml" else b"<CDR/>"
 
     def get_pdf(provider_id, fmt, name):
         assert provider_id == "documento_sintetico" and name == filename
         calls.append(fmt)
+        if fmt == preferred:
+            preferred_started.set()
+            assert xml_started.wait(3)
         if fmt == preferred and first_unavailable and "cdr" not in metadata:
             raise ProviderError("INVALID_PDF_RESPONSE")
         if fmt == ("A4" if first_unavailable else alternate) and not checks:
@@ -336,7 +345,7 @@ def test_accepted_ticket_prints_before_a4_a5_or_cdr_and_reuses_archives(accepted
     provider = SimpleNamespace(get_by_id=lambda _: metadata, get_pdf=get_pdf)
     with pytest.raises(ProviderError, match="PROVIDER_ARTIFACT_PENDING"):
         worker.save_artifacts(SessionLocal, document_id, provider)
-    assert checks and calls == ["xml", preferred, alternate, "A4", "A5"]
+    assert checks and set(calls[:2]) == {"xml", preferred} and calls[2:] == [alternate, "A4", "A5"]
     metadata["cdr"] = "cdr"
     calls.clear()
     worker.save_artifacts(SessionLocal, document_id, provider)
@@ -362,3 +371,104 @@ def test_thermal_download_stops_immediately_for_provider_rate_limit(accepted_tic
     with SessionLocal() as db:
         status = serialize_document(db, db.get(FiscalDocument, document_id))
         assert not status["pos_thermal_available"] and [file["kind"] for file in status["artifacts"]] == ["xml"]
+
+
+@pytest.fixture
+def recent_acceptance(accepted_ticket):
+    with SessionLocal.begin() as db:
+        row, _, xml, pdf = accepted_ticket(db, "production")
+        issuer = db.get(FiscalIssuer, row.issuer_id)
+        issuer.provider_persona_id, issuer.environment = "test-signer", "production"
+        metadata = {"status": "ACEPTADO", "fileName": row.file_name, "personaId": issuer.provider_persona_id,
+                    "production": True, "xml": "original-xml", "cdr": "original-cdr"}
+        attempt = FiscalAttempt(document_id=row.id, kind="poll", attempt_number=1,
+            request={"documentId": row.provider_document_id}, finished_at=datetime.now(timezone.utc),
+            outcome="received", response=metadata)
+        db.add(attempt)
+        db.flush()
+        return row.id, attempt.id, metadata, xml, pdf
+
+
+@pytest.mark.parametrize("mismatch", ["documentId", "fileName", "production", "personaId", "expired", "retry", "pending"])
+def test_only_recent_successful_bound_acceptance_can_supply_artifact_links(recent_acceptance, mismatch):
+    doc_id, attempt_id, metadata, _, _ = recent_acceptance
+    settings = SimpleNamespace(lease_seconds=90)
+    with SessionLocal.begin() as db:
+        row, attempt = db.get(FiscalDocument, doc_id), db.get(FiscalAttempt, attempt_id)
+        assert worker._recent_accepted_metadata(db, row, settings) == metadata
+        if mismatch == "documentId":
+            attempt.request = {"documentId": "different-document"}
+        elif mismatch == "expired":
+            attempt.finished_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        elif mismatch == "retry":
+            attempt.kind = "artifacts"
+        elif mismatch == "pending":
+            attempt.response = {**metadata, "status": "PENDIENTE"}
+        else:
+            attempt.response = {**metadata, mismatch: False if mismatch == "production" else "other-identity"}
+        db.flush()
+        assert worker._recent_accepted_metadata(db, row, settings) is None
+
+
+def test_expired_cdn_url_preserves_good_pdf_then_retries_only_missing_files(recent_acceptance, monkeypatch):
+    doc_id, _, metadata, xml, pdf = recent_acceptance
+    formats, notices = [], []
+    def get_pdf(_, fmt, __):
+        formats.append(fmt)
+        return pdf
+
+    def download(url, **kwargs):
+        if url == "original-xml":
+            raise ProviderError("ARTIFACT_DOWNLOAD_FAILED")
+        return xml if url == "refreshed-xml" else b"<CDR/>"
+
+    def updated(document_id):
+        assert document_id == doc_id
+        with SessionLocal() as db:
+            state = serialize_document(db, db.get(FiscalDocument, document_id))
+            notices.append((state["pos_thermal_available"], {a["format"] or a["kind"] for a in state["artifacts"]}))
+
+    provider = SimpleNamespace(get_pdf=get_pdf, get_by_id=lambda _: pytest.fail("Use the just-confirmed acceptance"))
+    monkeypatch.setattr(worker, "download_provider_artifact", download)
+    monkeypatch.setattr(worker, "notify_print_update", updated)
+    with pytest.raises(ProviderError, match="ARTIFACT_DOWNLOAD_FAILED") as error:
+        worker.save_artifacts(SessionLocal, doc_id, provider)
+    assert error.value.retryable and formats == ["ticket80mm"] and notices == [(False, {"ticket80mm"})]
+    with SessionLocal.begin() as db:
+        db.add(FiscalAttempt(document_id=doc_id, kind="artifacts", attempt_number=1,
+            request={}, finished_at=datetime.now(timezone.utc), outcome="error"))
+    provider.get_by_id = lambda _: {**metadata, "xml": "refreshed-xml"}
+    worker.save_artifacts(SessionLocal, doc_id, provider)
+    assert formats == ["ticket80mm", "ticket58mm", "A4", "A5"]
+    assert len(notices) == 5 and notices[1] == (True, {"ticket80mm", "xml"})
+    assert [files - notices[i-1][1] for i, (_, files) in enumerate(notices) if i >= 2] == [
+        {"ticket58mm"}, {"cdr", "A4"}, {"A5"}]
+    worker.save_artifacts(SessionLocal, doc_id, provider)
+    assert len(notices) == 5
+
+
+@pytest.mark.parametrize("terminal", ["ACEPTADO", "RECHAZADO", "EXCEPCION"])
+def test_status_wake_after_durable_terminal_transition_only(accepted_ticket, tmp_path, monkeypatch, terminal):
+    with SessionLocal.begin() as db:
+        row, _, _, _ = accepted_ticket(db, "development")
+        row.local_status, row.provider_status = "pending", "PENDIENTE"
+        doc_id, filename, external_id = row.id, row.file_name, row.provider_document_id
+        db.scalar(select(FiscalJob).where(FiscalJob.document_id == doc_id)).kind = "poll"
+    observed = []
+    def on_change(document_id):
+        with SessionLocal() as db:
+            observed.append(db.get(FiscalDocument, document_id).provider_status)
+    monkeypatch.setattr(worker, "notify_print_update", on_change)
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    monkeypatch.setattr(worker, "_now", lambda: now)
+    states = iter(("PENDIENTE", terminal))
+    provider = SimpleNamespace(get_by_id=lambda _: {"status": next(states), "fileName": filename})
+    settings = worker.FiscalSettings(enabled=True, root=tmp_path)
+    assert worker.run_once(SessionLocal, lambda _: provider, settings)
+    assert observed == []
+    now += timedelta(minutes=5)
+    assert worker.run_once(SessionLocal, lambda _: provider, settings)
+    assert observed == [terminal]
+    with SessionLocal() as db:
+        attempts = list(db.scalars(select(FiscalAttempt).where(FiscalAttempt.document_id == doc_id)))
+        assert len(attempts) == 2 and all(attempt.request["documentId"] == external_id for attempt in attempts)

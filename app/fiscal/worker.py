@@ -1,5 +1,6 @@
 """Durable local worker. A lost send lease authorizes reconciliation, not resend."""
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import random
@@ -7,6 +8,7 @@ import secrets
 from sqlalchemy import select
 from .config import FiscalSettings, PILOT_RUC, retry_delay
 from .models import FiscalArtifact, FiscalAttempt, FiscalDocument, FiscalEvent, FiscalIssuer, FiscalJob
+from .print_updates import notify_print_update
 from .security import CredentialVault, issuer_credentials, sanitize
 from .transport import ApiSunatClient, MockApiSunatClient, ProviderError
 from .artifacts import ArtifactStore, download_provider_artifact
@@ -128,6 +130,8 @@ def claim_job(session_factory, settings: FiscalSettings, *, artifacts_only=None,
             document.local_status = "sending"
         attempt = FiscalAttempt(document_id=document.id, kind=job.kind, attempt_number=job.attempts,
                                 request={"fileName": document.file_name, "snapshot_hash": document.preview_hash})
+        if job.kind in {"poll", "reconcile"} and document.provider_document_id:
+            attempt.request["documentId"] = document.provider_document_id
         db.add(attempt)
         db.flush()
         return job.id, digest, job.fencing_version, attempt.id, job.kind, document.id
@@ -280,8 +284,13 @@ def run_once(session_factory, provider_factory=None, settings=None, *, artifacts
                 artifacts_queued = True
             else:
                 job.status = "done"
+        print_state_changed = kind != "artifacts" and (
+            current.local_status in {"accepted", "rejected", "exception", "manual_review"}
+            or job.status == "manual_review")
     if artifacts_queued and on_artifacts_queued:
         on_artifacts_queued()
+    if print_state_changed:
+        notify_print_update(document_id)
     return True
 
 
@@ -314,6 +323,9 @@ def save_artifacts(session_factory, document_id, provider, settings=None):
         width = reserved_thermal_width(db, document) if accepted_thermal else None
         existing = set(db.execute(select(FiscalArtifact.kind, FiscalArtifact.format).where(
             FiscalArtifact.document_id == document_id)).tuples())
+        accepted_metadata = None
+        if width and document.environment == "production" and ("xml", "") not in existing:
+            accepted_metadata = _recent_accepted_metadata(db, document, settings)
         db.expunge(document)
 
     files = [("xml", ""), ("cdr", "")]
@@ -328,7 +340,7 @@ def save_artifacts(session_factory, document_id, provider, settings=None):
         return
 
     if document.environment != "mock":
-        metadata = provider.get_by_id(document.provider_document_id)
+        metadata = accepted_metadata or provider.get_by_id(document.provider_document_id)
         if metadata.get("fileName") != document.file_name or metadata.get("status") != document.provider_status:
             raise ProviderError("PROVIDER_DOCUMENT_MISMATCH")
         # cdn.apisunat.com was returned by the real DEV getById XML/CDR contract.
@@ -337,6 +349,40 @@ def save_artifacts(session_factory, document_id, provider, settings=None):
         allowed.update(host.strip() for host in os.getenv("FISCAL_ARTIFACT_ALLOWED_HOSTS", "").split(",") if host.strip())
 
     incomplete = None
+    def download_link(kind):
+        try:
+            return download_provider_artifact(metadata[kind], allowed_hosts=allowed, max_bytes=settings.max_artifact_bytes)
+        except ProviderError as error:
+            if accepted_metadata and error.code == "ARTIFACT_DOWNLOAD_FAILED":
+                # A temporary URL can expire. Retry with a fresh authenticated getById.
+                raise ProviderError(error.code, retryable=True) from None
+            raise
+
+    if width and ("xml", "") in missing and ("pdf", f"ticket{width}mm") in missing and metadata.get("xml"):
+        # Two independent reads of the accepted document. Keep DB storage on this thread.
+        # Preserve either successful download even if its companion has to be retried.
+        preferred = f"ticket{width}mm"
+        xml_error = None
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fiscal-receipt") as executor:
+            first_pdf = executor.submit(provider.get_pdf, document.provider_document_id, preferred, document.file_name)
+            try:
+                xml = download_link("xml")
+            except ProviderError as error:
+                xml_error = error
+            else:
+                _store_row(session_factory, store, document, "xml", xml, "",
+                           "application/zip" if xml.startswith(b"PK") else "application/xml")
+            try:
+                pdf = first_pdf.result()
+            except ProviderError as error:
+                if error.code not in {"INVALID_PDF_RESPONSE", "PROVIDER_REQUEST_REJECTED"}:
+                    raise
+                incomplete = error
+            else:
+                _store_row(session_factory, store, document, "pdf", pdf, preferred, "application/pdf")
+        if xml_error:
+            raise xml_error
+        missing = [file for file in missing if file not in {("xml", ""), ("pdf", preferred)}]
     for kind, fmt in missing:
         if kind == "pdf":
             try:
@@ -359,11 +405,31 @@ def save_artifacts(session_factory, document_id, provider, settings=None):
                     raise pending
                 incomplete = pending
                 continue
-            content = download_provider_artifact(metadata[kind], allowed_hosts=allowed, max_bytes=settings.max_artifact_bytes)
+            content = download_link(kind)
             media_type = "application/zip" if content.startswith(b"PK") else "application/xml"
         _store_row(session_factory, store, document, kind, content, fmt, media_type)
     if incomplete:
         raise incomplete
+
+
+def _recent_accepted_metadata(db, document, settings):
+    # The preceding authenticated getById already returned the private XML/CDR links.
+    # Recheck identity and environment before reusing them. Retries, restarts after
+    # the lease window, and older audit records use fresh provider metadata.
+    attempt = db.scalar(select(FiscalAttempt).where(FiscalAttempt.document_id == document.id,
+        FiscalAttempt.finished_at >= _now() - timedelta(seconds=settings.lease_seconds))
+        .order_by(FiscalAttempt.finished_at.desc(), FiscalAttempt.id.desc()).limit(1))
+    if (not attempt or attempt.kind not in {"poll", "reconcile"} or attempt.outcome != "received"
+            or attempt.request.get("documentId") != document.provider_document_id):
+        return None
+    metadata = attempt.response or {}
+    persona_id = db.scalar(select(FiscalIssuer.provider_persona_id).where(FiscalIssuer.id == document.issuer_id,
+        FiscalIssuer.ruc == document.ruc, FiscalIssuer.environment == "production"))
+    if (isinstance(metadata, dict) and persona_id and metadata.get("personaId") == persona_id
+            and metadata.get("fileName") == document.file_name and metadata.get("production") is True
+            and metadata.get("status") == "ACEPTADO" and metadata.get("xml")):
+        return metadata
+    return None
 
 
 def _store_row(session_factory, store, document, kind, content, format, media_type):
@@ -379,5 +445,8 @@ def _store_row(session_factory, store, document, kind, content, format, media_ty
         db.scalar(select(FiscalDocument).where(FiscalDocument.id == document.id).with_for_update())
         row = db.scalar(select(FiscalArtifact).where(FiscalArtifact.document_id == document.id,
                          FiscalArtifact.kind == kind, FiscalArtifact.format == format))
-        if row is None:
-            db.add(FiscalArtifact(document_id=document.id, kind=kind, format=format, media_type=media_type, **values))
+        if row is not None:
+            return
+        db.add(FiscalArtifact(document_id=document.id, kind=kind, format=format, media_type=media_type, **values))
+    if document.local_status == "accepted" and kind in {"xml", "pdf"}:
+        notify_print_update(document.id)
