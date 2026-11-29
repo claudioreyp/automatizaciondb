@@ -4,6 +4,7 @@ from copy import deepcopy
 
 
 FONT_SIZES = ("small", "normal", "large")
+BRANCH_RASTER = "_branch_print_raster"
 PRINTING_JSON_DEFAULTS = {
     "printer_config": {"automatic_printing": True},
     "customer_ticket_template": {
@@ -16,6 +17,8 @@ PRINTING_JSON_DEFAULTS = {
 
 def printing_json(field: str, value: dict | None) -> dict:
     result = deepcopy(value) if isinstance(value, dict) else {}
+    if field == "customer_ticket_template":
+        result.pop(BRANCH_RASTER, None)
     for key, default in PRINTING_JSON_DEFAULTS[field].items():
         supplied = result.get(key, default)
         if key == "font_size":
@@ -30,6 +33,9 @@ def printing_json(field: str, value: dict | None) -> dict:
 
 def preserve_printing_extensions(field: str, supplied: dict, stored: dict | None) -> dict:
     # Legacy clients replace their known JSON, but cannot erase fields they predate.
+    known = set(PRINTING_JSON_DEFAULTS[field])
+    if field == "customer_ticket_template":
+        known.update({"branding", BRANCH_RASTER})
     preserved = {key: value for key, value in (stored or {}).items()
-                 if key in PRINTING_JSON_DEFAULTS[field] and key not in supplied}
+                 if key in known and key not in supplied}
     return {**deepcopy(preserved), **supplied}

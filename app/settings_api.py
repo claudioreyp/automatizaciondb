@@ -12,6 +12,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
+from anyio import from_thread
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import func, or_, select
@@ -114,6 +115,7 @@ from .settings_service import (
     sync_legacy_branch_fields,
     verify_staff_pin,
 )
+from .receipt_branding import BRANCH_RASTER, branch_logo, rasterize_logo, branding_enabled
 from .staff_email import deliver_confirmation as _deliver_staff_invitation, issue_confirmation, revoke_email, send_password_reset
 from .staff_pin import assign_pin, matching_staff
 from .models import StaffEmailConfirmation
@@ -273,13 +275,33 @@ def _times_response(settings: BranchSettings) -> dict:
     }
 
 
-def _printing_response(settings: BranchSettings) -> dict:
-    return {
+def _printing_response(settings: BranchSettings, branch: Branch) -> dict:
+    result = {
         "branch_id": settings.branch_id,
         "advanced_printing": settings.advanced_printing,
         **{field: printing_json(field, getattr(settings, field)) for field in PRINTING_JSON_DEFAULTS},
         "version": settings.version,
     }
+    if not branding_enabled(branch.business_id, branch.id):
+        return result
+    raw_template = settings.customer_ticket_template or {}
+    result["branch_print_logo"] = branch_logo(branch, raw_template)
+    result["branch_logo_status"] = "ready" if result["branch_print_logo"] else (
+        "unavailable" if branch.logo_storage_path else "missing")
+    return result
+
+
+def _legacy_remote_print_logo(branch: Branch) -> str | None:
+    path = branch.logo_storage_path or ""
+    if not path.startswith("supabase://impulsa-private/"):
+        return None
+    try:
+        data, _ = from_thread.run(load_private_file, path)
+        if len(data) <= BRANCH_MEDIA_MAX_BYTES:
+            return rasterize_logo(data)
+    except (FileNotFoundError, OSError, ValueError, httpx.HTTPError):
+        pass
+    return None
 
 
 @router.get("/business")
@@ -430,6 +452,18 @@ async def upload_branch_media(
     field = "logo_storage_path" if media_kind == "logo" else "cover_storage_path"
     old_path = getattr(branch, field)
     setattr(branch, field, new_path)
+    if media_kind == "logo" and new_path.startswith("supabase://") and branding_enabled(branch.business_id, branch.id):
+        # Keep a small branch-owned derivative beside the print template. Order
+        # transactions must never need network access to render a stored logo.
+        printing = get_or_create_branch_settings(db, branch)
+        printing = db.scalar(select(BranchSettings).where(BranchSettings.id == printing.id)
+                             .with_for_update().execution_options(populate_existing=True))
+        try:
+            derivative = rasterize_logo(data)
+        except ValueError:
+            derivative = None
+        printing.customer_ticket_template = {**(printing.customer_ticket_template or {}),
+                                            BRANCH_RASTER: {"path": new_path, "png": derivative}}
     branch.version += 1
     response = serialize_branch_profile(branch)
     audit(
@@ -486,6 +520,12 @@ async def delete_branch_media(
     old_path = getattr(branch, field)
     before = serialize_branch_profile(branch)
     setattr(branch, field, None)
+    if media_kind == "logo" and old_path and old_path.startswith("supabase://") and branding_enabled(branch.business_id, branch.id):
+        printing = db.scalar(select(BranchSettings).where(BranchSettings.branch_id == branch.id,
+                             BranchSettings.business_id == branch.business_id).with_for_update())
+        if printing and BRANCH_RASTER in (printing.customer_ticket_template or {}):
+            printing.customer_ticket_template = {k: v for k, v in printing.customer_ticket_template.items()
+                                                if k != BRANCH_RASTER}
     branch.version += 1
     response = serialize_branch_profile(branch)
     audit(
@@ -927,8 +967,13 @@ def get_printing_settings(
     user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _, settings = _branch_settings(db, user, branch_id, "printing")
-    return _printing_response(settings)
+    branch, settings = _branch_settings(db, user, branch_id, "printing")
+    result = _printing_response(settings, branch)
+    if result.get("branch_logo_status") == "unavailable" and BRANCH_RASTER not in (settings.customer_ticket_template or {}):
+        logo = _legacy_remote_print_logo(branch)
+        if logo:
+            result.update(branch_print_logo=logo, branch_logo_status="available", branch_logo_version=branch.version)
+    return result
 
 
 @router.patch("/branches/{branch_id}/printing")
@@ -944,17 +989,32 @@ def update_printing_settings(
     scope = f"settings.branch.{branch.id}.printing.update"
     if existing := get_idempotent_response(db, scope, key, branch.business_id):
         return existing
+    derivative = None
+    if (payload.prepare_branch_logo_version is not None or "branding" in payload.customer_ticket_template
+            ) and not branding_enabled(branch.business_id, branch.id):
+        raise HTTPException(403, "La personalización fiscal está limitada a la sucursal habilitada.")
+    if payload.prepare_branch_logo_version is not None:
+        assert_version(branch.version, payload.prepare_branch_logo_version)
+        derivative = branch_logo(branch, settings.customer_ticket_template or {}) or _legacy_remote_print_logo(branch)
+        if not derivative:
+            raise HTTPException(409, "No se pudo recuperar el logo de la sucursal. Vuelve a cargar la configuración.")
+        branch = db.scalar(select(Branch).where(Branch.id == branch.id).with_for_update()
+                           .execution_options(populate_existing=True))
+        assert_version(branch.version, payload.prepare_branch_logo_version)
     settings = db.scalar(
         select(BranchSettings).where(BranchSettings.id == settings.id).with_for_update()
+        .execution_options(populate_existing=True)
     )
     assert_version(settings.version, payload.expected_version)
-    values = payload.model_dump(exclude={"expected_version"})
+    values = payload.model_dump(exclude={"expected_version", "prepare_branch_logo_version"})
     for field in PRINTING_JSON_DEFAULTS:
         values[field] = preserve_printing_extensions(field, values[field], getattr(settings, field))
+    if derivative:
+        values["customer_ticket_template"][BRANCH_RASTER] = {"path": branch.logo_storage_path, "png": derivative}
     for field, value in values.items():
         setattr(settings, field, value)
     settings.version += 1
-    response = _printing_response(settings)
+    response = _printing_response(settings, branch)
     audit(
         db,
         user,

@@ -1,0 +1,284 @@
+"""Offline thermal copies, one-time cashier/branding snapshot and original-file fallback."""
+from dataclasses import replace
+from copy import deepcopy
+from decimal import Decimal
+from hashlib import sha256
+from io import BytesIO
+from shutil import which
+from subprocess import run
+from types import SimpleNamespace
+from zipfile import ZipFile
+from xml.etree import ElementTree
+
+from PIL import Image
+from pypdf import PdfReader
+import pytest
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
+from sqlalchemy import select
+import zxingcpp
+
+from app.database import SessionLocal
+from app.errors import CodedHTTPException
+from app.fiscal.artifacts import ArtifactStore
+from app.fiscal.models import FiscalArtifact, FiscalEvent
+from app.fiscal.service import create_document, serialize_document, save_settings
+from app.fiscal.thermal_pdf import render_receipt
+from app.fiscal.thermal_receipts import (sample_receipt, ThermalPreviewInput, thermal_pdf_response,
+                                         thermal_preview_response)
+from app.fiscal.thermal_source import signed_receipt
+from app.models import BranchSettings, Order, OrderItem, Payment, StaffMember
+from app.receipt_branding import rasterize_logo
+from test_fiscal_core import actor, configured, sale, reserve, settings_body  # existing isolated fixtures
+
+
+SAMPLE_CODE = "20100070970|01|F001|00000004|4.58|30.00|2026-11-28 13:30:48|6|20100070970|TW9ja0RpZ2VzdA=="
+SUNAT_CODE = SAMPLE_CODE.replace(" 13:30:48", "")
+
+
+def embedded_pdf(qr):
+    image = zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(qr, zxingcpp.QRCode), 5)
+    bitmap = Image.frombytes("L", (image.shape[1], image.shape[0]), bytes(image))
+    buf = BytesIO()
+    canvas = Canvas(buf)
+    canvas.drawImage(ImageReader(bitmap), 20, 20, 130, 130)
+    canvas.save()
+    return buf.getvalue()
+
+
+def archived_xml():
+    raw = '''<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+       xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+       <ds:Signature><ds:SignedInfo><ds:Reference URI=""><ds:DigestValue>TW9ja0RpZ2VzdA==</ds:DigestValue></ds:Reference></ds:SignedInfo></ds:Signature>
+       <ID>F001-00000004</ID><IssueDate>2026-11-28</IssueDate><IssueTime>13:30:48</IssueTime><InvoiceTypeCode>01</InvoiceTypeCode>
+       <DocumentCurrencyCode>PEN</DocumentCurrencyCode><AccountingSupplierParty><Party><PartyIdentification><ID>20100070970</ID></PartyIdentification>
+       <PartyLegalEntity><RegistrationName>Restaurante de muestra</RegistrationName><RegistrationAddress><AddressLine><Line>Av. Perú 123</Line></AddressLine></RegistrationAddress></PartyLegalEntity>
+       </Party></AccountingSupplierParty><AccountingCustomerParty><Party><PartyIdentification><ID schemeID="6">20100070970</ID></PartyIdentification>
+       <PartyLegalEntity><RegistrationName>Cliente de muestra SAC</RegistrationName></PartyLegalEntity></Party></AccountingCustomerParty>
+       <TaxTotal><TaxAmount>4.58</TaxAmount></TaxTotal><LegalMonetaryTotal><LineExtensionAmount>25.42</LineExtensionAmount><PayableAmount>30.00</PayableAmount></LegalMonetaryTotal>
+       <InvoiceLine><InvoicedQuantity>1</InvoicedQuantity><LineExtensionAmount>25.42</LineExtensionAmount><TaxTotal><TaxAmount>4.58</TaxAmount><TaxSubtotal><TaxableAmount>25.42</TaxableAmount><TaxAmount>4.58</TaxAmount><TaxCategory><Percent>18</Percent><TaxExemptionReasonCode>10</TaxExemptionReasonCode><TaxScheme><ID>1000</ID></TaxScheme></TaxCategory></TaxSubtotal></TaxTotal>
+       <PricingReference><AlternativeConditionPrice><PriceAmount>30</PriceAmount></AlternativeConditionPrice></PricingReference>
+       <Item><Description>Pizza de demostración</Description></Item></InvoiceLine></Invoice>'''
+    buf = BytesIO()
+    with ZipFile(buf, "w") as archive:
+        archive.writestr("factura.xml", raw)
+    return buf.getvalue()
+
+
+def mock_row():
+    return SimpleNamespace(ruc="20100070970", document_type="01", number=4, series="F001", snapshot={
+        "issuer": {"tax_regime": "RMT"}, "customer": {"document_type": "RUC", "document_number": "20100070970"},
+        "total": "30.00", "tax_amount": "4.58"})
+
+
+@pytest.mark.parametrize("provider_code", [SAMPLE_CODE, SUNAT_CODE])
+def test_provider_xml_and_original_qr_must_agree(provider_code):
+    data = signed_receipt(mock_row(), archived_xml(), embedded_pdf(provider_code))
+    assert data["qr"] == SUNAT_CODE and data["total"] == "30.00"
+    assert data["customer_doc"] == "RUC 20100070970" and data["tax_summary"][-1] == ("IGV (18%)", Decimal("4.58"))
+    with pytest.raises(ValueError):
+        signed_receipt(mock_row(), archived_xml(), embedded_pdf(SAMPLE_CODE.replace("4.58|30", "0.00|30")))
+    foreign = mock_row()
+    foreign.ruc = "20999999999"
+    with pytest.raises(ValueError):
+        signed_receipt(foreign, archived_xml(), embedded_pdf(SAMPLE_CODE))
+
+
+def test_issue_date_and_digest_must_match_without_inventing_missing_values():
+    with ZipFile(BytesIO(archived_xml())) as archive:
+        xml = archive.read("factura.xml")
+    row = mock_row()
+    pdf = embedded_pdf(SUNAT_CODE)
+    without_time = xml.replace(b"<IssueTime>13:30:48</IssueTime>", b"")
+    assert signed_receipt(row, without_time, pdf)["datetime"] == "28/11/2026"
+    with pytest.raises(ValueError):
+        signed_receipt(row, xml.replace(b"<IssueDate>2026-11-28</IssueDate>", b""), pdf)
+    with pytest.raises(ValueError):
+        signed_receipt(row, xml.replace(b"TW9ja0RpZ2VzdA==", b"T3RybyBoYXNo"), pdf)
+    row.snapshot["issued_at"] = "2026-11-29"
+    with pytest.raises(ValueError):
+        signed_receipt(row, xml, pdf)
+
+
+def test_mixed_affectations_and_discounts_reconcile_to_signed_total():
+    with ZipFile(BytesIO(archived_xml())) as source:
+        xml = ElementTree.fromstring(source.read("factura.xml"))
+    # Repeat a synthetic line as an exonerated and an unaffected concept.
+    for scheme, reason in (("9997", "20"), ("9998", "30")):
+        item = deepcopy(xml.find("{*}InvoiceLine"))
+        for leaf, value in (("LineExtensionAmount", "5.00"), ("TaxAmount", "0.00"), ("TaxableAmount", "5.00"),
+                            ("Percent", "0"), ("TaxExemptionReasonCode", reason), ("PriceAmount", "5.00")):
+            for node in item.findall(".//{*}" + leaf):
+                node.text = value
+        item.find(".//{*}TaxScheme/{*}ID").text = scheme
+        xml.append(item)
+    xml.find("{*}LegalMonetaryTotal/{*}LineExtensionAmount").text = "35.42"
+    xml.find("{*}LegalMonetaryTotal/{*}PayableAmount").text = "40.00"
+    row = mock_row()
+    row.snapshot.update(total="40", subtotal="43", discount="3", delivery_fee="0")
+    pdf = embedded_pdf(SAMPLE_CODE.replace("|30.00|", "|40.00|"))
+    receipt = signed_receipt(row, ElementTree.tostring(xml), pdf)
+    assert dict(receipt["tax_summary"]) == {"Op. gravada": Decimal("25.42"), "IGV (18%)": Decimal("4.58"),
+                                             "Op. exonerada": Decimal("5"), "Op. inafecta": Decimal("5")}
+    assert receipt["discount_included"] == 3 and receipt["total"] == "40.00"
+    row.snapshot["discount"] = "5"
+    with pytest.raises(ValueError, match="Descuento"):
+        signed_receipt(row, ElementTree.tostring(xml), pdf)
+    row.snapshot["discount"] = "3"
+    xml.find("{*}InvoiceLine/{*}TaxTotal/{*}TaxSubtotal/{*}TaxCategory/{*}Percent").text = "0"
+    with pytest.raises(ValueError, match="Afectación"):
+        signed_receipt(row, ElementTree.tostring(xml), pdf)
+
+
+@pytest.mark.parametrize("width,doc_type,nrus", [(58, "03", True), (80, "01", False)])
+def test_pdf_size_seller_footer_logo_tax_and_printed_qr(tmp_path, width, doc_type, nrus):
+    data = sample_receipt(doc_type, nrus=nrus)
+    # The strict renderer is shared. Official payload here is a synthetic, long QR.
+    data["qr"] = SAMPLE_CODE
+    buf = BytesIO()
+    Image.new("RGB", (48, 24), "black").save(buf, format="PNG")
+    presentation = {"logo_data_url": rasterize_logo(buf.getvalue()), "footer": "Gracias por volver",
+                    "subtitle": "Salón", "seller": "Jorge Pérez", "payment_methods": ["Efectivo"]}
+    content = render_receipt(data, presentation, width, environment="sample")
+    page = PdfReader(BytesIO(content)).pages[0]
+    assert float(page.mediabox.width)*25.4/72 == pytest.approx(width, abs=.01)
+    text = page.extract_text()
+    assert all(value in text for value in ("Jorge Pérez", "Gracias por volver", "Salón", "30.00", "SIN VALOR", "Contado"))
+    assert ("IGV" in text) == (not nrus)
+    assert "apisunat.com/buscar" not in text
+    assert len(page.images) == 1
+    if which("pdftoppm"):
+        source = tmp_path/"receipt.pdf"
+        source.write_bytes(content)
+        run(["pdftoppm", "-r", "203", "-png", "-singlefile", str(source), str(tmp_path/"paper")], check=True)
+        with Image.open(tmp_path/"paper.png") as bitmap:
+            assert [code.text for code in zxingcpp.read_barcodes(bitmap)] == [SAMPLE_CODE]
+
+
+@pytest.mark.parametrize("width", [58, 80])
+@pytest.mark.parametrize("doc_type", ["01", "03"])
+def test_production_footer_and_readable_qr_match_signed_document(tmp_path, width, doc_type):
+    row = mock_row()
+    with ZipFile(BytesIO(archived_xml())) as archive:
+        xml = archive.read("factura.xml")
+    provider_code = SAMPLE_CODE
+    if doc_type == "03":
+        row.document_type, row.series = "03", "B001"
+        xml = xml.replace(b"F001-", b"B001-").replace(b">01</InvoiceTypeCode>", b">03</InvoiceTypeCode>")
+        provider_code = provider_code.replace("|01|F001|", "|03|B001|")
+    source = signed_receipt(row, xml, embedded_pdf(provider_code))
+    presentation = {"seller": "Jorge Pérez", "footer": "¡Gracias por tu visita!", "payment_methods": ["Efectivo"]}
+    content = render_receipt(source, presentation, width, environment="production")
+    page = PdfReader(BytesIO(content)).pages[0]
+    printable = " ".join(page.extract_text().split())
+    assert float(page.mediabox.width) * 25.4 / 72 == pytest.approx(width, abs=.001)
+    assert "SIN VALOR" not in printable and "DESARROLLO" not in printable
+    assert printable.count(source["id"]) == 2
+    assert printable.endswith(
+        f"¡Gracias por tu visita! {source['id']} Representación impresa del comprobante electrónico. "
+        "Consulta y descarga tu comprobante en apisunat.com/buscar"
+    )
+    if which("pdftoppm"):
+        receipt = tmp_path / "ticket.pdf"
+        receipt.write_bytes(content)
+        run(["pdftoppm", "-r", "203", "-png", "-singlefile", str(receipt), str(tmp_path / "ticket")], check=True)
+        with Image.open(tmp_path / "ticket.png") as bitmap:
+            codes = zxingcpp.read_barcodes(bitmap, formats=zxingcpp.BarcodeFormat.QRCode)
+            assert [(code.text, code.ec_level) for code in codes] == [(source["qr"], "Q")]
+
+
+def test_issuance_freezes_scoped_seller_and_brand_once(tenant, configured, actor, sale):
+    with SessionLocal.begin() as db:
+        staff = StaffMember(business_id=actor.business_id, first_name="Jorge", last_name="Pérez")
+        db.add(staff)
+        branch = db.scalar(select(BranchSettings).where(BranchSettings.branch_id == actor.branch_id))
+        if branch is None:
+            branch = BranchSettings(branch_id=actor.branch_id, business_id=actor.business_id)
+            db.add(branch)
+        branch.printer_config = {"paper_width_mm": 58}
+        branch.customer_ticket_template = {"branding": {"footer": "Gracias por volver"}}
+        db.flush()
+        operator = replace(actor, staff_member_id=staff.id)
+        row, body = reserve(db, operator, sale)
+        payload = db.scalar(select(FiscalEvent.payload).where(FiscalEvent.document_id == row.id,
+                                                               FiscalEvent.event == "issuance_reserved"))
+        assert "presentation" not in row.snapshot
+        assert payload["presentation"]["seller"] == "Jorge Pérez" and payload["presentation"]["width"] == 58
+        assert payload["presentation"]["payment_methods"] == ["Efectivo"]
+        staff.first_name = "Otro"
+        branch.customer_ticket_template = {"branding": {"footer": "Otro pie"}}
+        assert create_document(db, operator, body, "fiscal-once").id == row.id
+        assert payload["presentation"]["footer"] == "Gracias por volver"
+        assert serialize_document(db, row)["pos_thermal_width_mm"] == 58
+        with pytest.raises(CodedHTTPException):
+            thermal_pdf_response(db, row, 58)
+
+
+def test_preview_reads_only_and_validates_image(tenant, actor):
+    with SessionLocal.begin() as db:
+        resp = thermal_preview_response(db, actor, ThermalPreviewInput(document_type="03", width=58))
+        assert resp.media_type == "application/pdf"
+        assert "MUESTRA" in PdfReader(BytesIO(resp.body)).pages[0].extract_text()
+        assert not db.new and not db.dirty
+    with pytest.raises(ValueError):
+        ThermalPreviewInput(document_type="01", width=80, logo_data_url="https://invalid/")
+
+
+@pytest.mark.parametrize("environment", ["development", "production"])
+def test_reprint_uses_reserved_name_and_leaves_official_files_intact(tenant, actor, tmp_path, monkeypatch, environment):
+    monkeypatch.setenv("FISCAL_LOCAL_ROOT", str(tmp_path))
+    store = ArtifactStore(tmp_path)
+    with SessionLocal.begin() as db:
+        save_settings(db, actor, settings_body(environment="development"))
+        seller = StaffMember(business_id=actor.business_id, first_name="Jorge", last_name="Pérez")
+        order = Order(business_id=actor.business_id, branch_id=actor.branch_id, number="PRUEBA-8", folio=8,
+                      status="ready", payment_status="paid", channel="takeaway", source="pos", subtotal=30,
+                      discount=0, delivery_fee=0, delivery_fee_status="final", total=30, version=1)
+        db.add_all([seller, order])
+        db.flush()
+        db.add_all([OrderItem(order_id=order.id, product_id=tenant["product_id"], product_name="Pizza",
+                              quantity=1, unit_price=30, line_total=30),
+                    Payment(business_id=actor.business_id, order_id=order.id, method="cash", amount=30, status="confirmed")])
+        db.flush()
+        row, _ = reserve(db, replace(actor, staff_member_id=seller.id), order.id, document_type="01",
+                         customer={"document_type": "RUC", "document_number": "20100070970", "name": "Cliente de muestra SAC"})
+        row.environment, row.local_status, row.provider_status = environment, "accepted", "ACEPTADO"
+        number = f"{row.series}-{row.number:08d}"
+        with ZipFile(BytesIO(archived_xml())) as zip_file:
+            xml = (zip_file.read("factura.xml").replace(b"F001-00000004", number.encode())
+                   .replace(b"2026-11-28", row.snapshot["issued_at"].encode()))
+        pdf = embedded_pdf(SAMPLE_CODE.replace("|F001|00000004|", f"|{row.series}|{row.number:08d}|")
+                           .replace("2026-11-28", row.snapshot["issued_at"]))
+        for kind, fmt, raw in (("xml", "", xml), ("pdf", "ticket80mm", pdf)):
+            if environment == "production":
+                stored = dict(storage_path="postgres", content=raw, sha256=sha256(raw).hexdigest(), byte_size=len(raw))
+            else:
+                stored = store.put(actor.business_id, actor.branch_id, row.id, kind, raw, fmt)
+            db.add(FiscalArtifact(document_id=row.id, kind=kind, format=fmt, media_type="application/octet-stream", **stored))
+        db.flush()
+        seller.first_name = "Relevo"
+        db.flush()
+        assert serialize_document(db, row)["pos_thermal_available"] is True
+        response = thermal_pdf_response(db, row, 58)
+        assert ("DESARROLLO" in response.headers["Content-Disposition"]) == (environment == "development")
+        output = response.body
+        assert output == thermal_pdf_response(db, row, 58).body
+        printed = PdfReader(BytesIO(output)).pages[0].extract_text()
+        assert "Jorge Pérez" in printed
+        assert ("DESARROLLO" in printed) == (environment == "development")
+        assert ("apisunat.com/buscar" in printed) == (environment == "production")
+        for local_status, provider_status in [("queued", None), ("processing", "PENDIENTE"), ("rejected", "RECHAZADO")]:
+            row.local_status, row.provider_status = local_status, provider_status
+            with pytest.raises(CodedHTTPException, match="original"):
+                thermal_pdf_response(db, row, 58)
+        row.local_status, row.provider_status = "accepted", "ACEPTADO"
+        files = list(db.scalars(select(FiscalArtifact).where(FiscalArtifact.document_id == row.id)))
+        for file in files:
+            saved = file.content if environment == "production" else store.read(file.storage_path, file.sha256)
+            assert saved == (pdf if file.kind == "pdf" else xml)
+        event = db.scalar(select(FiscalEvent).where(FiscalEvent.document_id == row.id, FiscalEvent.event == "issuance_reserved"))
+        event.payload = {key: value for key, value in event.payload.items() if key != "presentation"}
+        db.flush()
+        assert serialize_document(db, row)["pos_thermal_available"] is False
+        with pytest.raises(CodedHTTPException, match="original"):
+            thermal_pdf_response(db, row, 80)

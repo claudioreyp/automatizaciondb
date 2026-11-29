@@ -1,0 +1,228 @@
+{
+  "cbc:UBLVersionID": {
+    "_text": "2.1"
+  },
+  "cbc:CustomizationID": {
+    "_text": "2.0"
+  },
+  "cbc:ID": {
+    "_text": "B001-00000001"
+  },
+  "cbc:IssueDate": {
+    "_text": "2026-11-07"
+  },
+  "cbc:IssueTime": {
+    "_text": "17:13:01"
+  },
+  "cbc:InvoiceTypeCode": {
+    "_attributes": {
+      "listID": "0101"
+    },
+    "_text": "03"
+  },
+  "cbc:Note": [
+    {
+      "_text": "VEINTIOCHO CON 09/100 SOLES",
+      "_attributes": {
+        "languageLocaleID": "1000"
+      }
+    }
+  ],
+  "cbc:DocumentCurrencyCode": {
+    "_text": "PEN"
+  },
+  "cac:AccountingSupplierParty": {
+    "cac:Party": {
+      "cac:PartyIdentification": {
+        "cbc:ID": {
+          "_attributes": {
+            "schemeID": "6"
+          },
+          "_text": "20100070970"
+        }
+      },
+      "cac:PartyName": {
+        "cbc:Name": {
+          "_text": "EMISOR DE PRUEBA"
+        }
+      },
+      "cac:PartyLegalEntity": {
+        "cbc:RegistrationName": {
+          "_text": "EMISOR DE PRUEBA S.A.C."
+        },
+        "cac:RegistrationAddress": {
+          "cbc:AddressTypeCode": {
+            "_text": "0000"
+          },
+          "cac:AddressLine": {
+            "cbc:Line": {
+              "_text": "DOMICILIO FISCAL DE PRUEBA"
+            }
+          }
+        }
+      }
+    }
+  },
+  "cac:AccountingCustomerParty": {
+    "cac:Party": {
+      "cac:PartyIdentification": {
+        "cbc:ID": {
+          "_attributes": {
+            "schemeID": "1"
+          },
+          "_text": "00000000"
+        }
+      },
+      "cac:PartyLegalEntity": {
+        "cbc:RegistrationName": {
+          "_text": "---"
+        }
+      }
+    }
+  },
+  "cac:TaxTotal": {
+    "cbc:TaxAmount": {
+      "_attributes": {
+        "currencyID": "PEN"
+      },
+      "_text": 2.67
+    },
+    "cac:TaxSubtotal": [
+      {
+        "cbc:TaxableAmount": {
+          "_attributes": {
+            "currencyID": "PEN"
+          },
+          "_text": 25.42
+        },
+        "cbc:TaxAmount": {
+          "_attributes": {
+            "currencyID": "PEN"
+          },
+          "_text": 2.67
+        },
+        "cac:TaxCategory": {
+          "cac:TaxScheme": {
+            "cbc:ID": {
+              "_text": "1000"
+            },
+            "cbc:Name": {
+              "_text": "IGV"
+            },
+            "cbc:TaxTypeCode": {
+              "_text": "VAT"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "cac:LegalMonetaryTotal": {
+    "cbc:LineExtensionAmount": {
+      "_attributes": {
+        "currencyID": "PEN"
+      },
+      "_text": 25.42
+    },
+    "cbc:TaxInclusiveAmount": {
+      "_attributes": {
+        "currencyID": "PEN"
+      },
+      "_text": 28.09
+    },
+    "cbc:PayableAmount": {
+      "_attributes": {
+        "currencyID": "PEN"
+      },
+      "_text": 28.09
+    }
+  },
+  "cac:InvoiceLine": [
+    {
+      "cbc:ID": {
+        "_text": 1
+      },
+      "cbc:InvoicedQuantity": {
+        "_attributes": {
+          "unitCode": "ZZ"
+        },
+        "_text": 1
+      },
+      "cbc:LineExtensionAmount": {
+        "_attributes": {
+          "currencyID": "PEN"
+        },
+        "_text": 25.42
+      },
+      "cac:PricingReference": {
+        "cac:AlternativeConditionPrice": {
+          "cbc:PriceAmount": {
+            "_attributes": {
+              "currencyID": "PEN"
+            },
+            "_text": 28.093220339
+          },
+          "cbc:PriceTypeCode": {
+            "_text": "01"
+          }
+        }
+      },
+      "cac:TaxTotal": {
+        "cbc:TaxAmount": {
+          "_attributes": {
+            "currencyID": "PEN"
+          },
+          "_text": 2.67
+        },
+        "cac:TaxSubtotal": [
+          {
+            "cbc:TaxableAmount": {
+              "_attributes": {
+                "currencyID": "PEN"
+              },
+              "_text": 25.42
+            },
+            "cbc:TaxAmount": {
+              "_attributes": {
+                "currencyID": "PEN"
+              },
+              "_text": 2.67
+            },
+            "cac:TaxCategory": {
+              "cbc:Percent": {
+                "_text": 10.5
+              },
+              "cbc:TaxExemptionReasonCode": {
+                "_text": "10"
+              },
+              "cac:TaxScheme": {
+                "cbc:ID": {
+                  "_text": "1000"
+                },
+                "cbc:Name": {
+                  "_text": "IGV"
+                },
+                "cbc:TaxTypeCode": {
+                  "_text": "VAT"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "cac:Item": {
+        "cbc:Description": {
+          "_text": "PRODUCTO DE PRUEBA"
+        }
+      },
+      "cac:Price": {
+        "cbc:PriceAmount": {
+          "_attributes": {
+            "currencyID": "PEN"
+          },
+          "_text": 25.4237288136
+        }
+      }
+    }
+  ]
+}

@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from .printing_settings import FONT_SIZES
+from .receipt_branding import BRANCH_RASTER, validate_branding
 
 
 class ApiModel(BaseModel):
@@ -1128,6 +1129,7 @@ class ScheduleAssignmentsReplace(ApiModel):
 
 class SettingsPrintingUpdate(ApiModel):
     advanced_printing: bool
+    prepare_branch_logo_version: int | None = Field(default=None, ge=1)
     printer_config: dict = Field(default_factory=dict)
     customer_ticket_template: dict = Field(default_factory=dict)
     kitchen_ticket_template: dict = Field(default_factory=dict)
@@ -1152,6 +1154,10 @@ class SettingsPrintingUpdate(ApiModel):
     @field_validator("customer_ticket_template")
     @classmethod
     def validate_receipt_text(cls, template: dict) -> dict:
+        if BRANCH_RASTER in template or "logo_data_url" in template:
+            raise ValueError("El logo de sucursal se administra en los datos de la sucursal.")
+        if "branding" in template:
+            validate_branding(template["branding"])
         for key in ("header_enabled", "footer_enabled"):
             if key in template and type(template[key]) is not bool:
                 raise ValueError(f"{key} must be a boolean")

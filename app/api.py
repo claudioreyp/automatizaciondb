@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import hashlib
 import secrets
 from datetime import date, datetime, time, timedelta, timezone
@@ -1647,11 +1648,37 @@ def restaurant_context(
             )
             branch_statement = branch_statement.where(Branch.id.in_(allowed_branch_ids or [-1]))
     branches = list(db.scalars(branch_statement.order_by(Branch.name)))
+    fiscal_access = {}
+    if (user.device_id and user.staff_member_id and user.branch_id
+            and (os.getenv("FISCAL_LOCAL_ENABLED", "").lower() == "true"
+                 or os.getenv("FISCAL_PILOT_ENABLED", "").lower() == "true")):
+        from .fiscal.config import FiscalSettings
+        from .fiscal.sales_access import delegated_sales, fiscal_manager
+        # A fiscal configuration fault must never prevent access to the main POS.
+        try:
+            fiscal_settings = FiscalSettings.from_env()
+        except ValueError:
+            fiscal_settings = FiscalSettings()
+        if fiscal_settings.enabled:
+            pilot = fiscal_settings.allows_scope(user.business_id, user.branch_id)
+            if not fiscal_settings.production_scope or pilot:
+                from sqlalchemy.exc import DBAPIError
+                try:
+                    with db.begin_nested():
+                        grant = delegated_sales(db, user)
+                    if grant:
+                        fiscal_access["fiscal_sales_enabled"] = True
+                    if pilot and (grant or fiscal_manager(user)):
+                        fiscal_access.update(fiscal_pilot_enabled=True, fiscal_pilot_branch_id=user.branch_id)
+                except DBAPIError:
+                    # POS access remains usable during a fiscal schema or grant rollout.
+                    pass
     return {
         "business": serialize_business(db, business),
         "branches": [staff_branch_view(serialize_branch(item), user) for item in branches],
         "role": user.role,
         "roles": sorted(effective_roles(db, user, resolved)),
+        **fiscal_access,
         "branch_ids": user.branch_ids,
         "cash_register_ids": user.cash_register_ids,
     }

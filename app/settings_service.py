@@ -799,7 +799,10 @@ def replace_staff_access(
     db.execute(delete(StaffMemberCashRegister).where(StaffMemberCashRegister.staff_member_id == member.id))
     db.add_all([StaffMemberCashRegister(staff_member_id=member.id, register_id=item) for item in sorted(selected)])
     db.execute(delete(StaffMemberRole).where(StaffMemberRole.staff_member_id == member.id))
-    db.execute(delete(StaffMemberBranch).where(StaffMemberBranch.staff_member_id == member.id))
+    # A fiscal sales grant belongs to a continuous eligible branch assignment.
+    retained = set(staff_branches(db, member.id)).intersection(normalized_branches) if needs_registers else set()
+    db.execute(delete(StaffMemberBranch).where(StaffMemberBranch.staff_member_id == member.id,
+                                               StaffMemberBranch.branch_id.not_in(retained)))
     db.add_all(
         [StaffMemberRole(staff_member_id=member.id, business_id=member.business_id, role=role) for role in normalized_roles]
         + [
@@ -808,7 +811,7 @@ def replace_staff_access(
                 business_id=member.business_id,
                 branch_id=branch_id,
             )
-            for branch_id in normalized_branches
+            for branch_id in normalized_branches if branch_id not in retained
         ]
     )
 

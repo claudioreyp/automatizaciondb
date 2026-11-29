@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import asyncio
+import os
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
 from fastapi.encoders import jsonable_encoder
@@ -26,6 +27,7 @@ from .database import Base, SessionLocal, engine
 from .errors import CodedHTTPException
 from .models import Branch
 from .realtime import hub
+from .fiscal.runner import pilot_worker
 
 
 @asynccontextmanager
@@ -34,7 +36,8 @@ async def lifespan(_: FastAPI):
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     if settings.auto_create_schema and settings.is_development:
         Base.metadata.create_all(bind=engine)
-    yield
+    with pilot_worker(SessionLocal):
+        yield
 
 
 settings = get_settings()
@@ -78,6 +81,11 @@ app.include_router(agent_usage_router)
 app.include_router(admin_agent_usage_router)
 app.include_router(agent_event_outbox_router)
 app.include_router(agent_selection_router)
+if ((os.environ.get("FISCAL_LOCAL_ENABLED", "").lower() == "true" and settings.is_development)
+        or (os.environ.get("ENVIRONMENT", "").lower() == "production"
+            and os.environ.get("FISCAL_PILOT_ENABLED", "").lower() == "true")):
+    from .fiscal.api import router as fiscal_router
+    app.include_router(fiscal_router)
 app.add_exception_handler(StarletteHTTPException, integration_http_exception)
 install_openapi(app)
 

@@ -21,6 +21,7 @@ from .models import (
     PrintJob, RestaurantTable, StaffMember, utcnow,
 )
 from .printing_settings import printing_json
+from .receipt_branding import freeze_customer_template
 
 logger = logging.getLogger(__name__)
 INTENT = "_pos_printing"
@@ -349,7 +350,8 @@ def refresh_unclaimed_initial_receipt(db: Session, order: Order) -> None:
         if job is not None and (job.status != "pending" or job.attempts != 0):
             continue
         previous = definition["payload"]
-        payload = build_print_payload(db, order, first, previous, "customer_receipt", previous.get("template", {}))
+        payload = build_print_payload(db, order, first, previous, "customer_receipt", previous.get("template", {}),
+                                      frozen_template=True)
         # Business and staff labels remain the recorded ones, not today's settings.
         for field in ("business", "branch", "created_by_name", "table_name"):
             payload[field] = deepcopy(previous.get(field))
@@ -362,7 +364,8 @@ def refresh_unclaimed_initial_receipt(db: Session, order: Order) -> None:
 
 
 def build_print_payload(db: Session, order: Order, ticket: KitchenTicket | None,
-                        config: dict, kind: str, template: dict, *, snapshot_context: dict | None = None) -> dict:
+                        config: dict, kind: str, template: dict, *, snapshot_context: dict | None = None,
+                        frozen_template: bool = False) -> dict:
     """Capture one document identically for automatic and explicitly requested jobs."""
     business = db.get(Business, order.business_id)
     branch = db.get(Branch, order.branch_id)
@@ -403,6 +406,8 @@ def build_print_payload(db: Session, order: Order, ticket: KitchenTicket | None,
     ) if ticket else None
     configured_copies = config.get("copies", 1)
     copies = max(1, min(5, configured_copies)) if type(configured_copies) is int else 1
+    if kind == "customer_receipt" and not frozen_template:
+        template = freeze_customer_template(branch, template)
     return PrintPayload(
         printer_name=config["printer_name"].strip(),
         print_language="escpos" if config.get("print_language") == "escpos" else "pixel",

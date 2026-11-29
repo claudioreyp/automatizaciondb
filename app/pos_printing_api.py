@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session, selectinload
 
 from .auth import AuthContext, get_current_user, order_access_filters
 from .database import get_db
-from .models import AuditEvent, BranchSettings, IdempotencyRecord, KitchenTicket, Order, PrintJob, utcnow
+from .models import AuditEvent, Branch, BranchSettings, IdempotencyRecord, KitchenTicket, Order, PrintJob, utcnow
+from .printing_settings import printing_json
+from .receipt_branding import freeze_customer_template, branding_enabled
 from .pos_printing import (
     OPERATIONAL_ROLES, TRANSPORT, PosPrintClaim, PosPrintClaimResponse, PosPrintComplete, PosPrintCreate,
     PosPrintJob, PosPrintingResponse, PosQzResponse, digest, invalidate_stale_job, is_local_job,
@@ -28,7 +30,7 @@ def _no_store(response: Response):
 router = APIRouter(tags=["POS printing"], dependencies=[Depends(_no_store)])
 
 
-def _order(db: Session, user: AuthContext, order_id: int, *, discovery: bool = False) -> Order:
+def _order(db: Session, user: AuthContext, order_id: int, *, discovery: bool = False, read_only: bool = False) -> Order:
     statement = select(Order).where(Order.id == order_id)
     if not user.is_superadmin:
         statement = statement.where(Order.business_id == user.business_id)
@@ -43,7 +45,7 @@ def _order(db: Session, user: AuthContext, order_id: int, *, discovery: bool = F
     roles = OPERATIONAL_ROLES | {"kitchen"} if discovery else OPERATIONAL_ROLES
     if not effective_roles(db, user, order.business_id).intersection(roles):
         raise HTTPException(403, "Insufficient POS printing permission")
-    if discovery:
+    if discovery or read_only:
         return order
     # SQLite has no FOR UPDATE. Take its write lock before loading any queue state.
     if db.get_bind().dialect.name == "sqlite":
@@ -156,6 +158,43 @@ def get_order_printing(order_id: int, user: AuthContext = Depends(get_current_us
                 "recoverable_error": not recovered}
     db.commit()
     return response
+
+
+@router.get("/orders/{order_id}/printing/customer-template")
+def get_order_customer_template(order_id: int, user: AuthContext = Depends(get_current_user),
+                                db: Session = Depends(get_db)):
+    """Read the note's presentation without materializing, invalidating or claiming a job."""
+    order = _order(db, user, order_id, read_only=True)
+    if not branding_enabled(order.business_id, order.branch_id):
+        raise HTTPException(404, "Plantilla no disponible.")
+    payload = db.scalar(select(PrintJob.payload).where(
+        PrintJob.business_id == order.business_id, PrintJob.branch_id == order.branch_id,
+        PrintJob.order_id == order.id, PrintJob.job_type == "customer_receipt",
+        PrintJob.paired_device_id.is_(None), PrintJob.printer_id.is_(None),
+        PrintJob.payload["_transport"].as_string() == TRANSPORT,
+    ).order_by(PrintJob.created_at, PrintJob.id).limit(1))
+    if payload is None:
+        first_context = db.scalar(select(KitchenTicket.context_snapshot).where(
+            KitchenTicket.order_id == order.id, KitchenTicket.business_id == order.business_id,
+            KitchenTicket.branch_id == order.branch_id, KitchenTicket.sequence == 1,
+        ))
+        intent = (first_context or {}).get(INTENT) or {}
+        if intent.get("transport") == TRANSPORT:
+            payload = next((job["payload"] for job in intent.get("jobs", [])
+                            if job.get("job_type") == "customer_receipt" and job.get("payload")), None)
+    if payload is not None:
+        template = payload.get("template") or {}
+        width = payload.get("paper_width_mm")
+    else:
+        settings = db.scalar(select(BranchSettings).where(BranchSettings.branch_id == order.branch_id,
+                             BranchSettings.business_id == order.business_id))
+        template = freeze_customer_template(db.get(Branch, order.branch_id),
+                                            (settings.customer_ticket_template or {}) if settings else {})
+        width = (settings.printer_config or {}).get("paper_width_mm") if settings else 80
+    visible = printing_json("customer_ticket_template", template)
+    return {"paper_width_mm": 58 if width == 58 else 80, "template": {
+        key: visible[key] for key in ("fields", "font_size", "header_enabled", "header_text",
+                                     "footer_enabled", "footer_text", "logo_data_url") if key in visible}}
 
 
 @router.get("/orders/{order_id}/printing/qz", response_model=PosQzResponse, response_model_exclude_unset=True)

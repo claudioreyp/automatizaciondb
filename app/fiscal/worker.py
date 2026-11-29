@@ -1,0 +1,310 @@
+"""Durable local worker. A lost send lease authorizes reconciliation, not resend."""
+from datetime import datetime, timedelta, timezone
+import hashlib
+import os
+import random
+import secrets
+from sqlalchemy import select
+from .config import FiscalSettings, PILOT_RUC, retry_delay
+from .models import FiscalArtifact, FiscalAttempt, FiscalDocument, FiscalEvent, FiscalIssuer, FiscalJob
+from .security import CredentialVault, production_credentials, sanitize
+from .transport import ApiSunatClient, MockApiSunatClient, ProviderError
+from .artifacts import ArtifactStore, download_provider_artifact
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _event(db, document, event, payload=None):
+    db.add(FiscalEvent(document_id=document.id, event=event, payload=sanitize(payload or {})))
+
+
+def _provider(document, settings, *, issuer=None):
+    if settings.production_scope or document.environment == "production":
+        if (not settings.matches_issuer(issuer) or document.environment != "production"
+                or not settings.allows_scope(document.business_id, document.branch_id)
+                or document.ruc != PILOT_RUC or document.issuer_id != issuer.id):
+            raise ProviderError("FISCAL_PILOT_SCOPE_MISMATCH", not_sent=True)
+        try:
+            credentials = production_credentials(issuer.provider_persona_id)
+        except ValueError:
+            raise ProviderError("FISCAL_CREDENTIAL_UNAVAILABLE", not_sent=True) from None
+        return ApiSunatClient(credentials, settings=settings)
+    if document.environment == "mock":
+        return MockApiSunatClient(document.snapshot, document.file_name)
+    if document.environment != "development":
+        raise ProviderError("FISCAL_PRODUCTION_DISABLED", not_sent=True)
+    vault = CredentialVault(settings.root, settings.key_file)
+    try:
+        credentials = vault.load(document.business_id, document.branch_id)
+    except ValueError:
+        raise ProviderError("FISCAL_CREDENTIAL_UNAVAILABLE", not_sent=True) from None
+    return ApiSunatClient(credentials, settings=settings)
+
+
+def _body(document):
+    if document.environment == "mock":
+        # This is an internal simulator input, explicitly not an APISUNAT documentBody.
+        return {"simulation": True, "snapshot_hash": document.preview_hash}
+    try:
+        from .body import create_provider_body
+        issued = document.issue_time
+        if issued and issued.tzinfo is None:
+            # SQLite drops the offset on round-trip; all emission reservations are stored in UTC.
+            issued = issued.replace(tzinfo=timezone.utc)
+        return create_provider_body(document.snapshot, file_name=document.file_name, issue_time=issued)
+    except (ImportError, ValueError):
+        raise ProviderError("CONTRACT_UNVERIFIED", not_sent=True) from None
+
+
+def _scoped_jobs(settings):
+    query = select(FiscalJob).join(FiscalDocument, FiscalDocument.id == FiscalJob.document_id)
+    if settings.production_scope:
+        business_id, branch_id = settings.production_scope
+        return query.where(FiscalDocument.business_id == business_id, FiscalDocument.branch_id == branch_id,
+                           FiscalDocument.ruc == PILOT_RUC, FiscalDocument.environment == "production")
+    return query.where(FiscalDocument.environment.in_(("mock", "development")))
+
+
+def claim_job(session_factory, settings: FiscalSettings):
+    settings.require_enabled()
+    if (settings.root / "RESTORE_RECONCILIATION_REQUIRED").exists():
+        return None
+    token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    now = _now()
+    with session_factory.begin() as db:
+        # Recover leases even when the server died between sending and saving the reply.
+        expired = db.scalars(_scoped_jobs(settings).where(FiscalJob.status == "running", FiscalJob.lease_until <= now)
+                             .with_for_update(skip_locked=True, of=FiscalJob).limit(20)).all()
+        for job in expired:
+            document = db.get(FiscalDocument, job.document_id)
+            job.fencing_version += 1
+            job.lease_hash, job.lease_until = None, None
+            if job.kind == "send":
+                document.local_status = "unknown"
+                job.kind, job.attempts = "reconcile", 0
+                _event(db, document, "send_lease_expired", {"outcome": "unknown"})
+                for attempt in db.scalars(select(FiscalAttempt).where(FiscalAttempt.document_id == document.id,
+                                           FiscalAttempt.kind == "send", FiscalAttempt.finished_at.is_(None))):
+                    attempt.finished_at, attempt.outcome = now, "unknown"
+                    attempt.error_code = "SEND_LEASE_EXPIRED"
+            job.status, job.available_at = "queued", now
+        # SessionLocal deliberately disables autoflush; make recovered work claimable now.
+        db.flush()
+        queue = _scoped_jobs(settings).where(FiscalJob.status == "queued", FiscalJob.available_at <= now)
+        if settings.production_scope and not settings.production_issuance_enabled:
+            queue = queue.where(FiscalJob.kind != "send")
+        job = db.scalar(queue.order_by(FiscalJob.available_at, FiscalJob.id)
+                        .with_for_update(skip_locked=True, of=FiscalJob).limit(1))
+        if job is None:
+            return None
+        document = db.scalar(select(FiscalDocument).where(FiscalDocument.id == job.document_id).with_for_update())
+        if document.local_status in {"accepted", "rejected", "exception"} and job.kind != "artifacts":
+            job.status = "done"
+            return None
+        if job.kind == "send" and (document.provider_document_id or document.local_status != "queued"):
+            job.kind, job.attempts = ("poll" if document.provider_document_id else "reconcile"), 0
+        job.status, job.lease_hash = "running", digest
+        job.lease_until = now + timedelta(seconds=settings.lease_seconds)
+        job.fencing_version += 1
+        job.attempts += 1
+        if job.kind == "send":
+            document.local_status = "sending"
+        attempt = FiscalAttempt(document_id=document.id, kind=job.kind, attempt_number=job.attempts,
+                                request={"fileName": document.file_name, "snapshot_hash": document.preview_hash})
+        db.add(attempt)
+        db.flush()
+        return job.id, digest, job.fencing_version, attempt.id, job.kind, document.id
+
+
+def run_once(session_factory, provider_factory=None, settings=None):
+    settings = settings or FiscalSettings.from_env()
+    claim = claim_job(session_factory, settings)
+    if claim is None:
+        return False
+    job_id, digest, version, attempt_id, kind, document_id = claim
+    with session_factory() as db:
+        document = db.get(FiscalDocument, document_id)
+        # All required values are immutable scalar/snapshot fields; no transaction is held over HTTPS.
+        issuer = db.get(FiscalIssuer, document.issuer_id) if document.environment == "production" else None
+        if issuer:
+            db.expunge(issuer)
+        db.expunge(document)
+    result, error = None, None
+    try:
+        provider = provider_factory(document) if provider_factory else _provider(document, settings, issuer=issuer)
+        if kind == "send":
+            body = _body(document)
+            with session_factory.begin() as db:
+                lease = db.scalar(select(FiscalJob).where(FiscalJob.id == job_id).with_for_update())
+                if lease.lease_hash != digest or lease.fencing_version != version:
+                    raise ProviderError("SEND_LEASE_STALE", not_sent=True)
+                attempt = db.get(FiscalAttempt, attempt_id)
+                attempt.request = {"fileName": document.file_name, "documentBody": sanitize(body),
+                                   "snapshot_hash": document.preview_hash}
+            submitted = provider.send_bill(document.file_name, body, contract_verified=document.environment in {"development", "production"})
+            result = {"status": submitted.status, "documentId": submitted.document_id}
+        elif kind == "poll":
+            if not document.provider_document_id:
+                raise ProviderError("PROVIDER_DOCUMENT_ID_MISSING")
+            result = provider.get_by_id(document.provider_document_id)
+            if result.get("fileName") != document.file_name:
+                raise ProviderError("PROVIDER_DOCUMENT_MISMATCH")
+        elif kind == "reconcile":
+            if document.provider_document_id:
+                result = provider.get_by_id(document.provider_document_id)
+                if result.get("fileName") != document.file_name:
+                    raise ProviderError("PROVIDER_DOCUMENT_MISMATCH")
+            else:
+                matches = provider.find_documents(document.document_type, document.series, document.number)
+                matches = [row for row in matches if row.get("fileName") == document.file_name]
+                # The documented getAll response does not guarantee an ID. Do not infer one.
+                result = {"reconciliation_matches": len(matches), "observed": matches[:2]}
+        elif kind == "artifacts":
+            save_artifacts(session_factory, document_id, provider, settings)
+            result = {"artifacts": "stored"}
+        else:
+            raise ProviderError("INVALID_JOB_KIND")
+        if kind in {"poll", "reconcile"} and "reconciliation_matches" not in result:
+            if result.get("status") not in {"PENDIENTE", "ACEPTADO", "RECHAZADO", "EXCEPCION"}:
+                raise ProviderError("INVALID_DOCUMENT_RESPONSE")
+    except ProviderError as exc:
+        error = exc
+    except Exception:
+        # Application exceptions after beginning a send can hide its result, too.
+        error = ProviderError("LOCAL_PROCESSING_FAILED", outcome_unknown=kind == "send")
+
+    with session_factory.begin() as db:
+        job = db.scalar(select(FiscalJob).where(FiscalJob.id == job_id).with_for_update())
+        current = db.scalar(select(FiscalDocument).where(FiscalDocument.id == document_id).with_for_update())
+        attempt = db.get(FiscalAttempt, attempt_id)
+        attempt.finished_at = _now()
+        attempt.response = sanitize(result or (error.provider_response if error else None) or {})
+        attempt.error_code = error.code if error else None
+        attempt.outcome = "unknown" if error and error.outcome_unknown else ("error" if error else "received")
+        if job.lease_hash != digest or job.fencing_version != version:
+            # Retain late evidence without allowing the stale worker to authorize a resend.
+            _event(db, current, "late_worker_result", {"attempt_id": attempt_id, "response": result or {}})
+            if result and kind == "send" and result.get("documentId") and current.provider_document_id is None:
+                current.provider_document_id, current.provider_status = result["documentId"], "PENDIENTE"
+                current.local_status = "pending"
+                job.kind, job.status, job.attempts, job.available_at = "poll", "queued", 0, _now()
+                job.lease_hash, job.lease_until = None, None
+                job.fencing_version += 1
+            return True
+        job.lease_hash, job.lease_until = None, None
+        current.version += 1
+        if error:
+            job.last_error_code = error.code
+            _event(db, current, "provider_error", {"code": error.code, "outcome_unknown": error.outcome_unknown})
+            if kind == "send" and error.outcome_unknown:
+                current.local_status = "unknown"
+                job.kind, job.status, job.attempts, job.available_at = "reconcile", "queued", 0, _now()
+            elif error.retryable and (kind != "send" or error.not_sent) and job.attempts < settings.max_attempts:
+                job.status = "queued"
+                job.available_at = _now() + timedelta(seconds=retry_delay(job.attempts, random_value=random.random()))
+                if kind == "send":
+                    current.local_status = "queued"
+            else:
+                job.status = "manual_review"
+                if kind != "artifacts":
+                    current.local_status = "manual_review" if current.local_status != "unknown" else "unknown"
+        elif kind == "send":
+            # Save the provider ID before any polling or artifact operations.
+            current.provider_document_id, current.provider_status = result["documentId"], result["status"]
+            current.local_status = "pending"
+            job.kind, job.status, job.attempts, job.available_at = "poll", "queued", 0, _now()
+            _event(db, current, "provider_received", {"status": "PENDIENTE"})
+        elif kind == "artifacts":
+            job.status = "done"
+        elif "reconciliation_matches" in result:
+            job.status = "manual_review"
+            current.local_status = "unknown"
+            job.last_error_code = "RECONCILIATION_REQUIRES_HUMAN"
+            _event(db, current, "reconciliation_incomplete", result)
+        else:
+            _apply_state(current, result)
+            _event(db, current, "provider_status", {"status": current.provider_status})
+            if current.provider_status == "PENDIENTE":
+                if job.attempts >= settings.max_attempts:
+                    job.status = "manual_review"
+                    job.last_error_code = "PENDING_REVIEW_REQUIRED"
+                else:
+                    job.status, job.available_at = "queued", _now() + timedelta(seconds=retry_delay(job.attempts, random_value=random.random()))
+            elif current.provider_status in {"ACEPTADO", "RECHAZADO"}:
+                job.kind, job.status, job.attempts, job.available_at = "artifacts", "queued", 0, _now()
+            else:
+                job.status = "done"
+    return True
+
+
+def _apply_state(document, result):
+    mapping = {"PENDIENTE": "pending", "ACEPTADO": "accepted", "RECHAZADO": "rejected", "EXCEPCION": "exception"}
+    if result.get("status") not in mapping:
+        raise ProviderError("INVALID_DOCUMENT_RESPONSE")
+    document.provider_status = result["status"]
+    document.local_status = mapping[document.provider_status]
+    document.faults, document.notes = result.get("faults", []), result.get("notes", [])
+    for field, key in (("issue_time", "issueTime"), ("response_time", "responseTime")):
+        if type(result.get(key)) in {int, float}:
+            try:
+                setattr(document, field, datetime.fromtimestamp(result[key], timezone.utc))
+            except (OverflowError, OSError, ValueError):
+                # An invalid optional timestamp cannot erase an accepted/rejected state.
+                document.notes = [*document.notes, {"code": "INVALID_PROVIDER_TIMESTAMP", "field": key}]
+
+
+def save_artifacts(session_factory, document_id, provider, settings=None):
+    settings = settings or FiscalSettings.from_env()
+    store = ArtifactStore(settings.root, settings.max_artifact_bytes)
+    with session_factory() as db:
+        document = db.get(FiscalDocument, document_id)
+        if document is None or document.local_status not in {"accepted", "rejected"} or not document.provider_document_id:
+            raise ProviderError("DOCUMENT_NOT_ACCEPTED")
+        db.expunge(document)
+        existing = {(row.kind, row.format) for row in db.scalars(select(FiscalArtifact).where(FiscalArtifact.document_id == document_id))}
+    if document.environment == "mock":
+        for kind in ("xml", "cdr"):
+            if (kind, "") not in existing:
+                content = f'<simulation kind="{kind}" document="{document.file_name}">SIN VALOR TRIBUTARIO</simulation>'.encode()
+                _store_row(session_factory, store, document, kind, content, "", "application/xml")
+    else:
+        metadata = provider.get_by_id(document.provider_document_id)
+        if metadata.get("fileName") != document.file_name or metadata.get("status") != document.provider_status:
+            raise ProviderError("PROVIDER_DOCUMENT_MISMATCH")
+        # cdn.apisunat.com was returned by the real DEV getById XML/CDR contract.
+        allowed = {"back.apisunat.com", "apisunat.com", "www.apisunat.com", "cdn.apisunat.com"}
+        # Additional hosts must be explicitly checked and configured by the server administrator.
+        allowed.update(host.strip() for host in os.getenv("FISCAL_ARTIFACT_ALLOWED_HOSTS", "").split(",") if host.strip())
+        for kind in ("xml", "cdr"):
+            if (kind, "") not in existing:
+                if not metadata.get(kind):
+                    raise ProviderError("PROVIDER_ARTIFACT_PENDING", retryable=True)
+                content = download_provider_artifact(metadata[kind], allowed_hosts=allowed, max_bytes=settings.max_artifact_bytes)
+                _store_row(session_factory, store, document, kind, content, "", "application/zip" if content.startswith(b"PK") else "application/xml")
+
+
+    if document.local_status == "accepted":
+        for format in ("A4", "A5", "ticket58mm", "ticket80mm"):
+            if ("pdf", format) not in existing:
+                content = provider.get_pdf(document.provider_document_id, format, document.file_name)
+                _store_row(session_factory, store, document, "pdf", content, format, "application/pdf")
+
+
+def _store_row(session_factory, store, document, kind, content, format, media_type):
+    if document.environment == "production":
+        if not isinstance(content, bytes) or not content or len(content) > store.max_bytes:
+            raise ProviderError("INVALID_ARTIFACT_SIZE")
+        values = {"storage_path": "postgres", "content": content, "sha256": hashlib.sha256(content).hexdigest(),
+                  "byte_size": len(content)}
+    else:
+        values = store.put(document.business_id, document.branch_id, document.id, kind, content, format)
+    with session_factory.begin() as db:
+        # Serialize artifact registration per document; content files are create-only.
+        db.scalar(select(FiscalDocument).where(FiscalDocument.id == document.id).with_for_update())
+        row = db.scalar(select(FiscalArtifact).where(FiscalArtifact.document_id == document.id,
+                         FiscalArtifact.kind == kind, FiscalArtifact.format == format))
+        if row is None:
+            db.add(FiscalArtifact(document_id=document.id, kind=kind, format=format, media_type=media_type, **values))

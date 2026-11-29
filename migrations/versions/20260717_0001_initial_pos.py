@@ -17,7 +17,9 @@ depends_on = None
 
 
 def upgrade() -> None:
-    Base.metadata.create_all(bind=op.get_bind(), checkfirst=True)
+    # The fiscal ledger has its own additive migration, privileges and policies.
+    legacy_tables = [table for table in Base.metadata.sorted_tables if not table.name.startswith("fiscal_")]
+    Base.metadata.create_all(bind=op.get_bind(), tables=legacy_tables, checkfirst=True)
 
 
 def downgrade() -> None:

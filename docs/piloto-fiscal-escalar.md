@@ -1,0 +1,25 @@
+# Piloto fiscal de ESCALARAI S.A.C.
+
+El piloto cubre boletas y facturas al contado en PEN para el RUC 20615906523, en RMT. La empresa y sucursal se seleccionan en el servidor. El encargado ingresa con dispositivo y PIN. Desde el pedido pagado, revisa el tipo de comprobante, los datos del comprador, los impuestos y el total antes de confirmar.
+
+## Alta del emisor
+
+1. Cotejar el RUC, razón social, domicilio, ubigeo y régimen en la ficha RUC y la empresa **de producción** de APISUNAT. El titular debe haber completado el alta en el portal y tener desactivado Nuevo RUS para este piloto. APISUNAT documenta la carga del certificado, el usuario secundario y las credenciales de GRE en su portal. La API pública documenta el envío de comprobantes y la consulta de numeración. [Guía del proveedor](https://docs.apisunat.com/otras-guias/pase-a-produccion) · [API de emisión](https://docs.apisunat.com/api-rest/personas)
+2. Confirmar el negocio y la sucursal en la instalación productiva. Reservar una serie exclusiva por tipo y cotejar el último correlativo de cada una con los registros del emisor. Registrar las referencias de la verificación. Usar cero solo para una serie confirmada como nueva.
+3. Generar una credencial de reemplazo de producción en la empresa correcta y guardarla en los secretos del servidor. Identificar sus otros consumidores antes de retirar la credencial anterior. Las credenciales del proveedor, del certificado y de SOL nunca se introducen en el POS.
+4. En Render configurar `FISCAL_PILOT_ENABLED=true`, `FISCAL_PILOT_ISSUANCE_ENABLED=false`, `FISCAL_PILOT_BUSINESS_ID`, `FISCAL_PILOT_BRANCH_ID`, `FISCAL_PILOT_PERSONA_ID` y `FISCAL_PILOT_PERSONA_TOKEN`. La aplicación comprueba el entorno de producción y exige PostgreSQL. El modo de pruebas local debe estar desactivado.
+5. Preparar un JSON privado con los campos de `Enrollment` en `scripts/enroll_fiscal_pilot.py`. Para ver el esquema, ejecutar `python -c "from scripts.enroll_fiscal_pilot import Enrollment; import json; print(json.dumps(Enrollment.model_json_schema(), indent=2))"`. El perfil contiene los datos verificados, los impuestos de las operaciones cubiertas y las dos series. El campo `reviewed_last_numbers` asocia cada serie con su último correlativo confirmado. El JSON no contiene contraseñas ni tokens.
+6. Ejecutar desde el servidor `python -m scripts.enroll_fiscal_pilot perfil.json` para comprobar ámbito y numeración mediante `lastDocument`. Con esos datos confirmados, repetir con `--apply` para guardar emisor, revisión y series en una transacción. El operador queda en la revisión tributaria. Una discrepancia exige conciliarla antes de continuar.
+7. En Ajustes → SUNAT, comprobar la conexión. Conceder el permiso de emisión al cajero correspondiente. Después de verificar los datos, los correlativos y la credencial de reemplazo, activar `FISCAL_PILOT_ISSUANCE_ENABLED=true`. La primera emisión corresponde a una venta real elegida y confirmada por el encargado.
+
+## Seguimiento y archivos
+
+La confirmación reserva la cobertura de la venta, el correlativo y el trabajo en PostgreSQL. El proceso web aloja un trabajador que reclama trabajos con bloqueo y vencimiento. Ante una respuesta perdida conserva el correlativo, consulta el resultado y deja la operación en revisión si no puede identificar el documento. Un reintento de pantalla debe usar la misma operación.
+
+La aceptación llega en una consulta posterior a APISUNAT. La descarga del XML, CDR y PDF puede tardar más. Los binarios de producción y sus hashes se guardan en PostgreSQL. Los tickets térmicos de documentos aceptados reproducen el vendedor registrado al emitir, el folio, la leyenda y la dirección de consulta. Si los archivos no concuerdan, revisar el PDF original. [Estados y archivos](https://docs.apisunat.com/api-rest/documents) · [Consulta pública](https://apisunat.com/buscar)
+
+## Pausa, restauración y reversión
+
+Pausar nuevas emisiones con `FISCAL_PILOT_ISSUANCE_ENABLED=false` y mantener `FISCAL_PILOT_ENABLED=true` para que continúen seguimiento y descarga. Inspeccionar los trabajos en revisión antes de habilitar nuevamente el envío. Tras restaurar PostgreSQL, arrancar siempre con la emisión pausada, comprobar los estados y cotejar las dos series con APISUNAT y con los registros posteriores al respaldo. Un documento de resultado incierto requiere conciliación humana.
+
+Ante un fallo de publicación, restaurar el despliegue anterior de la web y de la API. Conservar la base, los archivos y las reservas de numeración. Para verificar una migración, comparar la revisión antes y después, los permisos del rol del servidor, RLS y los conteos del nuevo libro fiscal. Mantener las copias de seguridad y sus claves en almacenamiento privado.
