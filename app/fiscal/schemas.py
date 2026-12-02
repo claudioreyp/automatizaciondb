@@ -44,7 +44,7 @@ class SettingsInput(StrictModel):
     default_tax_rate: Decimal = Field(default=Decimal("18"), ge=0, le=100, decimal_places=2)
     reduced_rate_verified: bool = False
     tax_profiles: dict[str, TaxProfile] = Field(default_factory=dict, max_length=1000)
-    series: list[SeriesInput] = Field(min_length=1, max_length=12)
+    series: list[SeriesInput] = Field(max_length=12)
 
     @field_validator("tax_profiles")
     @classmethod
@@ -159,6 +159,7 @@ class SettingsOutput(StrictModel):
     configured: bool
     issuer: IssuerOutput | None
     production_enabled: bool = False
+    production_preview_enabled: bool = False
     first_production_accepted_at: str | None = None
     credential_status: CredentialStatus
 
@@ -222,6 +223,7 @@ class ArtifactOutput(StrictModel):
 
 
 class DocumentOutput(StrictModel):
+    print_wait_supported: bool = False
     pos_thermal_available: bool = False
     pos_thermal_width_mm: Literal[58, 80] | None = None
     id: str

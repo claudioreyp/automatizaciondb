@@ -1,5 +1,8 @@
 """Server-only encrypted credential vault; no secrets in metadata or repr."""
 from dataclasses import dataclass, field
+import base64
+import binascii
+import hmac
 import json
 import os
 from pathlib import Path
@@ -30,6 +33,50 @@ def production_credentials(expected_persona_id: str | None) -> ProviderCredentia
     if not persona_id or persona_id != expected_persona_id:
         raise ValueError("FISCAL_PRODUCTION_PERSONA_MISMATCH")
     return ProviderCredentials(persona_id, os.getenv("FISCAL_PILOT_PERSONA_TOKEN", ""), "production")
+
+
+def pilot_link_cipher(issuer) -> Fernet:
+    """Bind each encrypted token to its verified issuer, even if a row is copied."""
+    try:
+        key = base64.b64decode(os.environ["FISCAL_PILOT_LINK_KEY"], altchars=b"-_", validate=True)
+        if len(key) != 32:
+            raise ValueError
+    except (KeyError, ValueError, binascii.Error):
+        raise ValueError("FISCAL_LINK_KEY_UNAVAILABLE") from None
+    context = f"apisunat-link:v1:{issuer.business_id}:{issuer.branch_id}:{issuer.ruc}:{issuer.provider_persona_id}"
+    return Fernet(base64.urlsafe_b64encode(hmac.digest(key, context.encode("ascii"), "sha256")))
+
+
+def commercial_link_cipher(issuer, environment: str, persona_id: str) -> Fernet:
+    try:
+        key = base64.b64decode(os.environ["FISCAL_COMMERCIAL_LINK_KEY"], altchars=b"-_", validate=True)
+        if len(key) != 32 or environment not in {"production", "development"}:
+            raise ValueError
+    except (KeyError, ValueError, binascii.Error):
+        raise ValueError("FISCAL_LINK_KEY_UNAVAILABLE") from None
+    context = f"apisunat:commercial:v1:{environment}:{issuer.business_id}:{issuer.branch_id}:{issuer.ruc}:{persona_id}"
+    return Fernet(base64.urlsafe_b64encode(hmac.digest(key, context.encode("ascii"), "sha256")))
+
+
+def issuer_credentials(issuer, environment: str = "production") -> ProviderCredentials:
+    if os.getenv("FISCAL_COMMERCIAL_ENABLED", "").lower() == "true" or environment == "development":
+        production = environment == "production"
+        persona = issuer.provider_persona_id if production else issuer.development_persona_id
+        encrypted = issuer.provider_token_ciphertext if production else issuer.development_token_ciphertext
+        if not persona or not encrypted:
+            raise ValueError("FISCAL_LINK_CREDENTIAL_UNAVAILABLE")
+        try:
+            token = commercial_link_cipher(issuer, environment, persona).decrypt(encrypted).decode("ascii")
+            return ProviderCredentials(persona, token, environment)
+        except (InvalidToken, ValueError):
+            raise ValueError("FISCAL_LINK_CREDENTIAL_UNAVAILABLE") from None
+    if issuer.provider_token_ciphertext is None:
+        return production_credentials(issuer.provider_persona_id)
+    try:
+        token = pilot_link_cipher(issuer).decrypt(issuer.provider_token_ciphertext).decode("ascii")
+        return ProviderCredentials(issuer.provider_persona_id, token, "production")
+    except (InvalidToken, ValueError):
+        raise ValueError("FISCAL_LINK_CREDENTIAL_UNAVAILABLE") from None
 
 
 def private_write_new(path: Path, content: bytes):

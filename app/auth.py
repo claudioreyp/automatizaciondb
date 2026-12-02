@@ -1,6 +1,6 @@
 import hashlib
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 
@@ -39,6 +39,7 @@ class AuthContext:
 
     branch_ids: tuple[int, ...] | None = None
     cash_register_ids: tuple[int, ...] | None = None
+    verified_account_session: bool = False
 
     def has_role(self, *allowed_roles: str) -> bool:
         roles = self.roles or (self.role,)
@@ -243,7 +244,8 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token has no subject")
     from .auth_sessions import validate_provider_session
     validate_provider_session(db, token, claims, settings)
-    return resolve_membership(db, user_id, x_business_id, x_branch_id)
+    membership = resolve_membership(db, user_id, x_business_id, x_branch_id)
+    return replace(membership, verified_account_session=True)
 
 
 def get_authenticated_identity(

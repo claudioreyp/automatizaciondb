@@ -22,11 +22,22 @@ class FiscalSettings:
 
     production_scope: tuple[int, int] | None = None
     production_issuance_enabled: bool = False
+    commercial: bool = False
+
+    @property
+    def hosted(self):
+        return self.commercial or self.production_scope is not None
 
     def allows_scope(self, business_id, branch_id):
+        if self.commercial:
+            return bool(self.enabled and business_id and branch_id)
         return self.enabled and self.production_scope == (business_id, branch_id)
 
     def matches_issuer(self, issuer):
+        if self.commercial:
+            return bool(issuer and self.allows_scope(issuer.business_id, issuer.branch_id)
+                        and issuer.environment == "production" and issuer.verified_at
+                        and issuer.tax_regime in {"NRUS", "RER", "RMT", "GENERAL"})
         return bool(issuer and self.allows_scope(issuer.business_id, issuer.branch_id)
                     and issuer.environment == "production" and issuer.ruc == PILOT_RUC
                     and issuer.tax_regime == PILOT_REGIME and issuer.verified_at)
@@ -36,13 +47,24 @@ class FiscalSettings:
         environment = os.getenv("ENVIRONMENT", "development").lower()
         enabled = os.getenv("FISCAL_LOCAL_ENABLED", "false").lower() == "true"
         pilot = os.getenv("FISCAL_PILOT_ENABLED", "").lower() == "true"
+        if os.getenv("FISCAL_COMMERCIAL_ENABLED", "").lower() == "true":
+            if pilot or enabled or environment != "production":
+                raise ValueError("FISCAL_COMMERCIAL_CONFIGURATION_CONFLICT")
+            try:
+                database = make_url(os.environ["DATABASE_URL"])
+                if database.get_backend_name() not in {"postgres", "postgresql"}:
+                    raise ValueError
+            except (ArgumentError, KeyError, ValueError):
+                raise ValueError("FISCAL_COMMERCIAL_REQUIRES_POSTGRES") from None
+            return cls(enabled=True, commercial=True,
+                       production_issuance_enabled=os.getenv("FISCAL_COMMERCIAL_ISSUANCE_ENABLED", "").lower() == "true")
         if pilot:
             if enabled or environment != "production":
                 raise ValueError("FISCAL_PILOT_REQUIRES_PRODUCTION")
             try:
                 database = make_url(os.environ["DATABASE_URL"])
                 scope = (int(os.environ["FISCAL_PILOT_BUSINESS_ID"]), int(os.environ["FISCAL_PILOT_BRANCH_ID"]))
-                if min(scope) < 1 or not database.drivername.startswith("postgresql"):
+                if min(scope) < 1 or database.get_backend_name() not in {"postgresql", "postgres"}:
                     raise ValueError()
             except (ArgumentError, KeyError, ValueError):
                 raise ValueError("FISCAL_PILOT_INVALID_CONFIGURATION") from None

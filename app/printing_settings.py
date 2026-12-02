@@ -31,6 +31,15 @@ def printing_json(field: str, value: dict | None) -> dict:
     return result
 
 
+def thermal_device_options(config: dict) -> dict:
+    copies = config.get("copies", 1)
+    return {
+        "print_language": "escpos" if config.get("print_language") == "escpos" else "pixel",
+        "paper_width_mm": 58 if config.get("paper_width_mm") == 58 else 80,
+        "copies": max(1, min(5, copies)) if type(copies) is int else 1,
+    }
+
+
 def preserve_printing_extensions(field: str, supplied: dict, stored: dict | None) -> dict:
     # Legacy clients replace their known JSON, but cannot erase fields they predate.
     known = set(PRINTING_JSON_DEFAULTS[field])

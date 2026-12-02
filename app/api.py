@@ -6,6 +6,7 @@ import json
 import os
 import hashlib
 import secrets
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -1650,27 +1651,44 @@ def restaurant_context(
             branch_statement = branch_statement.where(Branch.id.in_(allowed_branch_ids or [-1]))
     branches = list(db.scalars(branch_statement.order_by(Branch.name)))
     fiscal_access = {}
-    if (user.device_id and user.staff_member_id and user.branch_id
+    if ((user.device_id and user.staff_member_id or user.verified_account_session)
             and (os.getenv("FISCAL_LOCAL_ENABLED", "").lower() == "true"
-                 or os.getenv("FISCAL_PILOT_ENABLED", "").lower() == "true")):
+                 or os.getenv("FISCAL_PILOT_ENABLED", "").lower() == "true"
+                 or os.getenv("FISCAL_COMMERCIAL_ENABLED", "").lower() == "true")):
         from .fiscal.config import FiscalSettings
-        from .fiscal.sales_access import delegated_sales, fiscal_manager
+        from .fiscal.sales_access import can_manage_fiscal, sales_branches
         # A fiscal configuration fault must never prevent access to the main POS.
         try:
             fiscal_settings = FiscalSettings.from_env()
         except ValueError:
             fiscal_settings = FiscalSettings()
         if fiscal_settings.enabled:
-            pilot = fiscal_settings.allows_scope(user.business_id, user.branch_id)
-            if not fiscal_settings.production_scope or pilot:
+            branch_id = user.branch_id
+            if fiscal_settings.commercial and not branch_id and branches:
+                branch_id = branches[0].id
+            if fiscal_settings.production_scope:
+                branch_id = branch_id or fiscal_settings.production_scope[1]
+                if not any(branch.id == branch_id for branch in branches):
+                    branch_id = None
+            scoped_user = replace(user, business_id=resolved, branch_id=branch_id)
+            pilot = fiscal_settings.allows_scope(scoped_user.business_id, branch_id)
+            if branch_id and (not fiscal_settings.production_scope or pilot):
                 from sqlalchemy.exc import DBAPIError
                 try:
                     with db.begin_nested():
-                        grant = delegated_sales(db, user)
-                    if grant:
+                        candidates = [branch.id for branch in branches] if fiscal_settings.commercial else [branch_id]
+                        sales = sales_branches(db, scoped_user, candidates, hosted=pilot)
+                    if fiscal_settings.commercial:
+                        fiscal_access.update(fiscal_commercial_enabled=True, fiscal_branch_id=branch_id,
+                                             fiscal_sales_branch_ids=sales)
+                    if sales:
                         fiscal_access["fiscal_sales_enabled"] = True
-                    if pilot and (grant or fiscal_manager(user)):
-                        fiscal_access.update(fiscal_pilot_enabled=True, fiscal_pilot_branch_id=user.branch_id)
+                    if can_manage_fiscal(scoped_user):
+                        fiscal_access["fiscal_management_enabled"] = True
+                    if pilot and "owner" in {scoped_user.role, *scoped_user.roles}:
+                        fiscal_access["fiscal_link_enabled"] = True
+                    if fiscal_settings.production_scope and pilot and sales:
+                        fiscal_access.update(fiscal_pilot_enabled=True, fiscal_pilot_branch_id=branch_id)
                 except DBAPIError:
                     # POS access remains usable during a fiscal schema or grant rollout.
                     pass

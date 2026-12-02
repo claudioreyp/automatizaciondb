@@ -83,7 +83,8 @@ app.include_router(agent_event_outbox_router)
 app.include_router(agent_selection_router)
 if ((os.environ.get("FISCAL_LOCAL_ENABLED", "").lower() == "true" and settings.is_development)
         or (os.environ.get("ENVIRONMENT", "").lower() == "production"
-            and os.environ.get("FISCAL_PILOT_ENABLED", "").lower() == "true")):
+            and (os.environ.get("FISCAL_PILOT_ENABLED", "").lower() == "true"
+                 or os.environ.get("FISCAL_COMMERCIAL_ENABLED", "").lower() == "true"))):
     from .fiscal.api import router as fiscal_router
     app.include_router(fiscal_router)
 app.add_exception_handler(StarletteHTTPException, integration_http_exception)

@@ -159,9 +159,7 @@ def _create(snapshot, *, file_name, issue_time):
     issuer = snapshot["issuer"]
     document_type = snapshot["document_type"]
     if snapshot["environment"] == "production":
-        from .config import PILOT_REGIME, PILOT_RUC
-        if (issuer["ruc"] != PILOT_RUC or issuer.get("tax_regime") != PILOT_REGIME
-                or document_type not in {"01", "03"} or not snapshot["customer"].get("document_number")):
+        if issuer.get("tax_regime") not in {"NRUS", "RER", "RMT", "GENERAL"} or document_type not in {"01", "03"}:
             _closed()
     nrus = issuer.get("tax_regime") == "NRUS"
     if nrus and (document_type != "03" or snapshot["customer"].get("document_type") not in {None, "DNI"}):

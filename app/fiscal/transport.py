@@ -1,8 +1,11 @@
 """Documented APISUNAT REST transport. HTTP success is never tax acceptance."""
 from dataclasses import dataclass
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPException, HTTPSConnection
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import re
 import textwrap
 from typing import Any
@@ -16,12 +19,42 @@ PROVIDER_STATES = {"PENDIENTE", "ACEPTADO", "RECHAZADO", "EXCEPCION"}
 PDF_FORMATS = {"A4", "A5", "ticket58mm", "ticket80mm"}
 
 
+class _RejectProviderCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+
+def pilot_http_client() -> httpx.Client:
+    """Keep only TLS connections between pilot jobs. Credentials belong to each request."""
+    return httpx.Client(timeout=httpx.Timeout(30, connect=10), follow_redirects=False, trust_env=False,
+                        limits=httpx.Limits(max_connections=2, max_keepalive_connections=2, keepalive_expiry=15),
+                        cookies=CookieJar(policy=_RejectProviderCookies()))
+
+
 class ProviderError(Exception):
-    def __init__(self, code: str, *, retryable=False, outcome_unknown=False, not_sent=False, provider_response=None):
+    def __init__(self, code: str, *, retryable=False, outcome_unknown=False, not_sent=False, provider_response=None,
+                 retry_at: datetime | None = None):
         super().__init__(code)
         self.code, self.retryable = code, retryable
         self.outcome_unknown, self.not_sent = outcome_unknown, not_sent
         self.provider_response = provider_response
+        self.retry_at = retry_at
+
+
+def _rate_limit_until(header: str):
+    now = datetime.now(timezone.utc)
+    if header.isascii() and header.isdecimal():
+        try:
+            return now + timedelta(seconds=int(header))
+        except (ValueError, OverflowError):
+            return datetime.max.replace(tzinfo=timezone.utc)
+    try:
+        date = parsedate_to_datetime(header)
+        if date.tzinfo is not None:
+            return max(now, date)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return now + timedelta(seconds=5)
 
 
 @dataclass(frozen=True)
@@ -43,26 +76,31 @@ def private_get(url: str, limit: int) -> httpx.Response:
             content = reply.read(limit + 1)
             if len(content) > limit:
                 raise ProviderError("PROVIDER_RESPONSE_TOO_LARGE")
-            return httpx.Response(reply.status, content=content)
+            retry_after = reply.getheader("Retry-After") if reply.status == 429 else None
+            return httpx.Response(reply.status, headers={"Retry-After": retry_after} if retry_after else {},
+                                  content=content)
         except (HTTPException, OSError):
             raise ProviderError("PROVIDER_READ_FAILED", retryable=True) from None
 
 
 class ApiSunatClient:
     def __init__(self, credentials: ProviderCredentials, *, client: httpx.Client | None = None,
-                 settings: FiscalSettings | None = None):
+                 settings: FiscalSettings | None = None, issuer_ruc: str | None = None):
         self.credentials = credentials
         self.settings = settings or FiscalSettings.from_env()
+        self.issuer_ruc = PILOT_RUC if self.settings.production_scope else issuer_ruc
         # Tests must inject a MockTransport client. No implicit retries exist here.
         self.client = client
 
     def _request(self, method: str, path: str, *, sending=False, **kwargs) -> httpx.Response:
         self.settings.require_enabled()
         production = self.credentials.environment == "production"
-        if production != bool(self.settings.production_scope):
+        if not self.settings.commercial and production != bool(self.settings.production_scope):
             raise ProviderError("FISCAL_PRODUCTION_DISABLED", not_sent=True)
+        if self.settings.commercial and not production and path != "/personas/lastDocument":
+            raise ProviderError("FISCAL_DEVELOPMENT_READ_ONLY", not_sent=True)
         mocked = self.client is not None and isinstance(getattr(self.client, "_transport", None), httpx.MockTransport)
-        if not production and not self.settings.development_network_allowed and not mocked:
+        if not production and not (self.settings.commercial or self.settings.development_network_allowed or mocked):
             raise ProviderError("FISCAL_DEVELOPMENT_NETWORK_DISABLED", not_sent=True)
         try:
             if method == "GET" and path == "/documents/getAll" and not mocked:
@@ -107,7 +145,8 @@ class ApiSunatClient:
             raise ProviderError("AUTHENTICATION_FAILED", not_sent=sending)
         if response.status_code == 429:
             # No provider guarantee that a send error had no effect: reconcile sends.
-            raise ProviderError("PROVIDER_RATE_LIMIT", retryable=not sending, outcome_unknown=sending)
+            raise ProviderError("PROVIDER_RATE_LIMIT", retryable=not sending, outcome_unknown=sending,
+                                retry_at=_rate_limit_until(response.headers.get("retry-after", "").strip()))
         if response.status_code >= 500:
             raise ProviderError("PROVIDER_UNAVAILABLE", retryable=not sending, outcome_unknown=sending)
         if response.status_code != 200:
@@ -136,6 +175,8 @@ class ApiSunatClient:
                                 else "PROVIDER_ENVIRONMENT_NOT_DEVELOPMENT", not_sent=True)
         if value.get("personaId") != self.credentials.persona_id or value.get("type") != document_type or value.get("serie") != series:
             raise ProviderError("PROVIDER_IDENTITY_MISMATCH", not_sent=True)
+        if self.issuer_ruc and value.get("ruc") is not None and str(value["ruc"]) != self.issuer_ruc:
+            raise ProviderError("PROVIDER_IDENTITY_MISMATCH", not_sent=True)
         # Preserve the provider's exact empty-history response; it does not prove a series is unused.
         no_last_number = "lastNumber" in value and value["lastNumber"] is None and value.get("suggestedNumber") == "00000001"
         reported_number = all(isinstance(value.get(key), str) and re.fullmatch(r"\d{8}", value[key])
@@ -146,16 +187,23 @@ class ApiSunatClient:
 
     def send_bill(self, file_name: str, document_body: dict[str, Any], *, contract_verified=False,
                   customer_email: str | None = None) -> BillSubmission:
+        if self.settings.commercial and self.credentials.environment != "production":
+            raise ProviderError("FISCAL_DEVELOPMENT_READ_ONLY", not_sent=True)
         match = re.fullmatch(r"(\d{11})-(01|03|07|08)-([FB][A-Z0-9]{3})-(\d{8})", file_name)
         if not match or int(match[4]) < 1 or not document_body or type(document_body) is not dict:
             raise ProviderError("INVALID_BILL_REQUEST", not_sent=True)
         if self.credentials.environment == "production" and (
-                not self.settings.production_issuance_enabled or not self.settings.production_scope
-                or match[1] != PILOT_RUC or match[2] not in {"01", "03"}):
+                not self.settings.production_issuance_enabled or not self.settings.hosted
+                or match[1] != self.issuer_ruc or match[2] not in {"01", "03"}):
             raise ProviderError("FISCAL_PRODUCTION_SEND_DISABLED", not_sent=True)
         if not contract_verified:
             raise ProviderError("CONTRACT_UNVERIFIED", not_sent=True)
-        numbering = self.check_connection(match[2], match[3])
+        try:
+            numbering = self.check_connection(match[2], match[3])
+        except ProviderError as error:
+            # Only lastDocument was attempted; the bill has not been submitted.
+            error.not_sent = True
+            raise
         requested_number = int(match[4])
         last_number = numbering["lastNumber"]
         if ((last_number is not None and requested_number <= int(last_number))
@@ -188,7 +236,8 @@ class ApiSunatClient:
             raise ProviderError("PROVIDER_IDENTITY_MISMATCH")
         if not isinstance(value.get("fileName"), str) or not re.fullmatch(r"\d{11}-(01|03|07|08)-[FB][A-Z0-9]{3}-\d{8}", value["fileName"]):
             raise ProviderError("INVALID_DOCUMENT_RESPONSE")
-        if self.credentials.environment == "production" and not value["fileName"].startswith(PILOT_RUC + "-"):
+        if self.credentials.environment == "production" and (
+                not self.issuer_ruc or not value["fileName"].startswith(self.issuer_ruc + "-")):
             raise ProviderError("PROVIDER_DOCUMENT_MISMATCH")
         if any(not isinstance(value.get(field, []), list) for field in ("faults", "notes")):
             raise ProviderError("INVALID_DOCUMENT_RESPONSE")
@@ -212,6 +261,9 @@ class ApiSunatClient:
         _document_id(document_id)
         if format not in PDF_FORMATS or not re.fullmatch(r"\d{11}-(01|03|07|08)-[FB][A-Z0-9]{3}-\d{8}", file_name):
             raise ProviderError("INVALID_PDF_REQUEST")
+        if self.credentials.environment == "production" and (
+                not self.issuer_ruc or not file_name.startswith(self.issuer_ruc + "-")):
+            raise ProviderError("PROVIDER_DOCUMENT_MISMATCH")
         response = self._request("GET", f"/documents/{document_id}/getPDF/{format}/{file_name}.pdf")
         if not response.content.startswith(b"%PDF-") or len(response.content) > self.settings.max_artifact_bytes:
             raise ProviderError("INVALID_PDF_RESPONSE")

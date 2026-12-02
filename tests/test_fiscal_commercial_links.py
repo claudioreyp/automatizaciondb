@@ -1,0 +1,234 @@
+"""Onboarding a commercial branch must not consume numbers or expose another branch."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from importlib import import_module
+from threading import Barrier
+
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.pool import NullPool
+
+from app.api import restaurant_context
+from app.auth import get_current_user
+from app.database import SessionLocal, engine
+from app.errors import CodedHTTPException
+from app.fiscal.api import router
+from app.fiscal.config import FiscalSettings
+from app.fiscal.models import FiscalDocument, FiscalIssuer, FiscalSeries
+from app.fiscal.owner_link import LinkInput, save_link
+from app.fiscal.security import issuer_credentials
+from app.fiscal.transport import ApiSunatClient
+from app.models import Branch
+from test_fiscal_core import actor, settings_body
+
+
+PREFIX = "/api/v1/fiscal"
+
+
+def test_link_migrations_preserve_existing_issuer():
+    temporary = create_engine(engine.url, poolclass=NullPool)
+    with temporary.begin() as db:
+        db.execute(text("CREATE TEMPORARY TABLE fiscal_issuers (id INTEGER PRIMARY KEY, provider_persona_id VARCHAR(100))"))
+        db.execute(text("INSERT INTO fiscal_issuers VALUES (1, 'previous-company')"))
+        with Operations.context(MigrationContext.configure(db)):
+            import_module("migrations.versions.20261129_0034_fiscal_owner_link").upgrade()
+            import_module("migrations.versions.20261202_0035_fiscal_commercial_links").upgrade()
+        assert db.execute(text("SELECT provider_persona_id, provider_token_ciphertext, provider_link_checked_at, "
+                               "development_persona_id, development_token_ciphertext, development_checked_at "
+                               "FROM fiscal_issuers")).one() == ("previous-company", None, None, None, None, None)
+
+
+@pytest.fixture
+def setup_pos(actor, monkeypatch):
+    owner = replace(actor, device_id=None, staff_member_id=None, verified_account_session=True)
+    session = {"user": owner}
+    settings = FiscalSettings(enabled=True, commercial=True, production_issuance_enabled=True)
+    monkeypatch.setenv("FISCAL_COMMERCIAL_ENABLED", "true")
+    monkeypatch.setenv("FISCAL_COMMERCIAL_LINK_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(FiscalSettings, "from_env", staticmethod(lambda: settings))
+    numbers = {}
+    calls = []
+
+    def reply(provider, method, path, *, json):
+        assert (method, path) == ("POST", "/personas/lastDocument")
+        kind, series = json["type"], json["serie"]
+        calls.append((provider.credentials.environment, kind, series))
+        last = numbers.get(series, 0)
+        return {"production": provider.credentials.environment == "production", "type": kind,
+                "serie": series, "personaId": json["personaId"],
+                "lastNumber": f"{last:08d}" if last else None, "suggestedNumber": f"{last + 1:08d}"}
+
+    monkeypatch.setattr(ApiSunatClient, "_json", reply)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_current_user] = lambda: session["user"]
+
+    @app.exception_handler(CodedHTTPException)
+    async def error(request, exc):
+        return JSONResponse({"detail": exc.detail, "code": exc.code}, status_code=exc.status_code)
+
+    with TestClient(app) as client:
+        yield client, session, owner, numbers, calls
+
+
+def profile(**changes):
+    return settings_body(environment="production", series=[], **changes).model_dump(mode="json")
+
+
+def link(env="production", **changes):
+    return {"environment": env, "persona_id": "persona-synthetic", "persona_token": (
+        "PRD_test-only-12345678" if env == "production" else "DEV_test-only-12345678"),
+        "confirmed_ruc": "20100070970", "identity_confirmed": True,
+        "boleta_series": "B021", "factura_series": "F021", **changes}
+
+
+def save_profile(client, **changes):
+    result = client.put(PREFIX + "/settings", json=profile(**changes))
+    assert result.status_code == 200, result.text
+
+
+def test_separate_environments_and_read_only_development_sample(setup_pos):
+    client, _, _, numbers, calls = setup_pos
+    save_profile(client)
+    assert not client.get(PREFIX + "/sales-profile").json()["configured"]
+    for env in ("development", "production"):
+        assert not client.get(PREFIX + "/link", params={"environment": env}).json()["configured"]
+        numbers["B021"] = 13 if env == "development" else 29
+        result = client.put(PREFIX + "/link", json=link(env))
+        assert result.status_code == 200, result.text
+        assert result.json()["issuance_enabled"] == (env == "production")
+        assert "token" not in result.text.lower()
+        if env == "development":
+            assert not client.get(PREFIX + "/sales-profile").json()["configured"]
+            assert not client.get(PREFIX + "/link").json()["configured"]
+    for kind in ("01", "03"):
+        result = client.get(PREFIX + "/development-sample", params={"document_type": kind})
+        assert result.status_code == 200, result.text
+        assert result.json()["environment"] == "development"
+        assert result.json()["total"] == "15.00"
+    sales = client.get(PREFIX + "/sales-profile").json()
+    assert sales["configured"] and sales["production_enabled"]
+    assert calls == [(env, kind, series) for env in ("development", "production")
+                     for kind, series in (("03", "B021"), ("01", "F021"))]
+    with SessionLocal() as db:
+        issuer = db.scalar(select(FiscalIssuer))
+        assert issuer.provider_token_ciphertext != link()["persona_token"].encode()
+        assert issuer_credentials(issuer).persona_token == link()["persona_token"]
+        assert issuer_credentials(issuer, "development").persona_token == link("development")["persona_token"]
+        assert {s.environment: s.last_number for s in db.scalars(select(FiscalSeries).where(
+            FiscalSeries.series == "B021"))} == {"production": 29, "development": 13}
+        assert not db.scalar(select(FiscalDocument.id))
+
+
+def test_branch_series_collision_other_tenant_and_credential_scope(setup_pos, tenant):
+    client, session, owner, _, _ = setup_pos
+    save_profile(client)
+    assert client.put(PREFIX + "/link", json=link()).status_code == 200
+    with SessionLocal.begin() as db:
+        branch = Branch(business_id=owner.business_id, name="Segunda", slug="segunda")
+        db.add(branch)
+        db.flush()
+        sibling = branch.id
+    session["user"] = replace(owner, branch_id=sibling)
+    assert not client.get(PREFIX + "/link").json()["configured"]
+    save_profile(client)
+    assert client.put(PREFIX + "/link", json=link()).json()["code"] == "FISCAL_LINK_SERIES_CONFLICT"
+    assert not client.get(PREFIX + "/link").json()["configured"]
+    result = client.put(PREFIX + "/link", json=link(boleta_series="B022", factura_series=None))
+    assert result.json()["configured"] and result.json()["factura_series"] is None
+    with SessionLocal.begin() as db:
+        first, second = list(db.scalars(select(FiscalIssuer).order_by(FiscalIssuer.id)))
+        second.provider_token_ciphertext = first.provider_token_ciphertext
+        with pytest.raises(ValueError, match="CREDENTIAL_UNAVAILABLE"):
+            issuer_credentials(second)
+    session["user"] = replace(owner, branch_id=tenant["other_branch_id"], business_id=tenant["other_business_id"])
+    assert not client.get(PREFIX + "/settings").json()["configured"]
+    save_profile(client)
+    result = client.put(PREFIX + "/link", json=link(boleta_series="B024", factura_series=None))
+    assert result.status_code == 409 and result.json()["code"] == "FISCAL_LINK_IDENTITY"
+    session["user"] = owner
+    assert client.get(PREFIX + "/link").json()["boleta_series"] == "B021"
+
+
+def test_owner_role_regime_and_numbering_guards(setup_pos):
+    client, session, owner, numbers, calls = setup_pos
+    save_profile(client, tax_regime="NRUS")
+    assert client.put(PREFIX + "/link", json=link()).json()["code"] == "FISCAL_LINK_REGIME"
+    assert client.put(PREFIX + "/link", json=link(factura_series=None, identity_confirmed=False)).status_code == 422
+    assert client.put(PREFIX + "/link", json=link(factura_series=None, confirmed_ruc="20000000001")).status_code == 422
+    assert not calls
+    form = link(factura_series=None)
+    numbers["B021"] = 15
+    assert client.put(PREFIX + "/link", json=form).status_code == 200
+    numbers["B021"] = 14
+    assert client.put(PREFIX + "/link", json=form).status_code == 200
+    numbers["B021"] = 19
+    assert client.put(PREFIX + "/link", json=form).json()["code"] == "FISCAL_LINK_NUMBERING"
+    with SessionLocal() as db:
+        assert db.scalar(select(FiscalSeries.last_number)) == 15
+    remaining = len(calls)
+    session["user"] = replace(owner, role="cashier", roles=("cashier",))
+    assert client.put(PREFIX + "/link", json=form).status_code == 403
+    assert client.put(PREFIX + "/settings", json=profile(expected_version=1)).status_code == 403
+    assert client.get(PREFIX + "/development-sample").status_code == 403
+    sales_issuer = client.get(PREFIX + "/sales-profile").json()["issuer"]
+    assert sales_issuer["ruc"] == form["confirmed_ruc"]
+    assert sales_issuer["series"] == [
+        {"document_type": "03", "series": "B021", "enabled": True}]
+    assert len(calls) == remaining
+    session["user"] = owner
+    assert client.get(PREFIX + "/link", headers={"X-Dev-Auth": "test-token"}).status_code == 403
+    assert client.get(PREFIX + "/link", headers={"X-Integration-Token": "test"}).status_code == 403
+
+
+def test_simultaneous_claims_of_provider_identity_are_serialized(setup_pos, tenant, monkeypatch):
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Requires PostgreSQL transaction-scoped advisory locks")
+    client, session, first, _, _ = setup_pos
+    save_profile(client)
+    second = replace(first, branch_id=tenant["other_branch_id"], business_id=tenant["other_business_id"])
+    session["user"] = second
+    save_profile(client)
+    gate = Barrier(2)
+    original = ApiSunatClient.check_connection
+
+    def simultaneous(provider, kind, series):
+        result = original(provider, kind, series)
+        gate.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(ApiSunatClient, "check_connection", simultaneous)
+
+    def enroll(actor, series):
+        form = LinkInput.model_validate(link(boleta_series=series, factura_series=None))
+        with SessionLocal() as db:
+            try:
+                return save_link(db, actor, FiscalSettings.from_env(), form)["configured"]
+            except CodedHTTPException as exc:
+                return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(enroll, (first, second), ("B121", "B221")))
+    assert set(results) == {True, "FISCAL_LINK_IDENTITY"}
+    with SessionLocal() as db:
+        assert len(list(db.scalars(select(FiscalSeries)))) == 1
+
+
+def test_context_advertises_only_the_cashiers_register_branches(setup_pos, tenant):
+    _, _, owner, _, _ = setup_pos
+    with SessionLocal.begin() as db:
+        first_by_name = Branch(business_id=owner.business_id, slug="anexo", name="Anexo")
+        db.add(first_by_name)
+        db.flush()
+        cashier = replace(owner, role="cashier", roles=("cashier",), branch_id=None,
+                          branch_ids=(first_by_name.id, owner.branch_id), cash_register_ids=(tenant["register_id"],))
+        result = restaurant_context(owner.business_id, cashier, db)
+        assert result["fiscal_commercial_enabled"] and result["fiscal_sales_enabled"]
+        assert result["fiscal_sales_branch_ids"] == [owner.branch_id]
+        assert not result.get("fiscal_link_enabled")

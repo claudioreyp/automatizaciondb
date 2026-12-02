@@ -9,8 +9,9 @@ from pydantic import Field, model_validator
 from sqlalchemy import select
 
 from .config import FiscalSettings
-from .dni_provider import lookup_new_dni
+from .dni_provider import lookup_provider_name
 from .models import FiscalDocument
+from .padron import lookup_ruc
 from .schemas import StrictModel
 from .service import issuer_for
 
@@ -62,6 +63,19 @@ _PLACEHOLDERS = {"-", "cliente sin nombre", "cliente de mostrador", "público en
                  "publico en general", "consumidor final", "sin nombre", "cliente general"}
 
 
+def lookup_buyer_ruc(db, user, number: str) -> dict:
+    local = lookup_ruc(number)
+    if local["status"] not in {"unavailable", "not_found"}:
+        return local
+    settings = FiscalSettings.from_env()
+    if not settings.allows_scope(user.business_id, user.branch_id):
+        return local
+    issuer = issuer_for(db, user)
+    if not settings.matches_issuer(issuer):
+        return local
+    return lookup_provider_name(db, issuer, number, settings, "RUC")
+
+
 def lookup_dni(db, user, number: str) -> dict:
     result = {"source": "restaurant_history", "name": None, "source_date": None, "status": "not_found"}
     issuer = issuer_for(db, user)
@@ -89,5 +103,5 @@ def lookup_dni(db, user, number: str) -> dict:
     if issuer.environment in {"development", "production"}:
         settings = FiscalSettings.from_env()
         if settings.enabled:
-            return lookup_new_dni(db, issuer, number, settings)
+            return lookup_provider_name(db, issuer, number, settings, "DNI")
     return result

@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import BranchSettings, Business, Payment, StaffMember
+from ..models import BranchSettings, Business, Membership, Payment, StaffMember
 from ..receipt_branding import MAX_LOGO_URL, normalized_logo, receipt_presentation
 from .artifacts import read_artifact
 from .config import FiscalSettings
@@ -31,13 +31,23 @@ class ThermalPreviewInput(BaseModel):
 
 
 def freeze_presentation(db, user, order_id, document_type):
-    if document_type not in {"01", "03"} or not user.staff_member_id:
+    if document_type not in {"01", "03"}:
         return None
-    staff = db.scalar(select(StaffMember).where(
-        StaffMember.id == user.staff_member_id, StaffMember.business_id == user.business_id))
-    if staff is None:
-        return None
-    seller = " ".join(word.strip() for word in (staff.first_name, staff.last_name) if word and word.strip())
+    seller = None
+    if user.staff_member_id:
+        staff = db.scalar(select(StaffMember).where(
+            StaffMember.id == user.staff_member_id, StaffMember.business_id == user.business_id))
+        if staff:
+            seller = " ".join(word.strip() for word in (staff.first_name, staff.last_name) if word and word.strip()) or "Caja"
+    elif user.verified_account_session:
+        scope = ((Membership.business_id == user.business_id)
+                 & (Membership.branch_id.is_(None) | (Membership.branch_id == user.branch_id)))
+        if user.is_superadmin:
+            scope = Membership.role == "superadmin"
+        seller = db.scalar(select(Membership.full_name).where(Membership.auth_user_id == user.user_id,
+            Membership.active.is_(True), scope).order_by(Membership.branch_id.desc().nulls_last(), Membership.id).limit(1))
+        if seller is not None:
+            seller = seller.strip() or "Caja"
     if not seller:
         return None
     settings = db.scalar(select(BranchSettings.printer_config).where(
@@ -48,7 +58,7 @@ def freeze_presentation(db, user, order_id, document_type):
     methods = {"cash": "Efectivo", "card": "Tarjeta", "yape": "Yape", "plin": "Plin",
                "transfer": "Transferencia", "bank_transfer": "Transferencia", "other": "Otro"}
     return {**receipt_presentation(db, user.business_id, user.branch_id, document_type),
-            "version": 1, "seller": seller, "staff_member_id": staff.id, "width": width,
+            "version": 1, "seller": seller, "staff_member_id": user.staff_member_id, "width": width,
             "payment_methods": [methods.get(method, method) for method in payments]}
 
 
@@ -62,10 +72,30 @@ def reserved_presentation(db, row):
     return presentation if presentation.get("version") == 1 and presentation.get("seller") else None
 
 
+def reserved_thermal_width(db, row):
+    if row.document_type not in {"01", "03"}:
+        return None
+    # Status polling and archival only need the configured width, not the frozen logo.
+    presentation = FiscalEvent.payload["presentation"]
+    snapshot = db.execute(select(presentation["width"], presentation["version"],
+        presentation["seller"].as_string() != "").where(
+        FiscalEvent.document_id == row.id, FiscalEvent.event == "issuance_reserved").limit(1)).first()
+    if snapshot:
+        width, version, has_seller = snapshot
+        if version == 1 and has_seller and width in (58, 80):
+            return width
+    return None
+
+
 def pdf_response(content, name):
     return Response(content=content, media_type="application/pdf", headers={
         "Content-Disposition": f'inline; filename="{name}"', "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff"})
+
+
+def ticket_pending(row):
+    return (row.local_status == "pending" and row.provider_status == "PENDIENTE"
+            and bool(row.provider_document_id))
 
 
 def thermal_pdf_response(db: Session, row, width: int):
@@ -73,18 +103,21 @@ def thermal_pdf_response(db: Session, row, width: int):
     if width not in (58, 80):
         fail("THERMAL_WIDTH_INVALID", "Elige papel de 58 u 80 mm.", 422)
     presentation = reserved_presentation(db, row)
-    if (not presentation or row.local_status != "accepted" or row.provider_status != "ACEPTADO"
+    early = ticket_pending(row)
+    if (not presentation or not (early or row.local_status == "accepted" and row.provider_status == "ACEPTADO")
             or row.environment not in {"development", "production"}):
         fail("THERMAL_RECEIPT_UNAVAILABLE", "Este documento conserva su PDF original de APISUNAT.", 409)
     files = {(file.kind, file.format): file for file in db.scalars(
         select(FiscalArtifact).where(FiscalArtifact.document_id == row.id))}
     xml = files.get(("xml", ""))
-    pdf = files.get(("pdf", f"ticket{width}mm")) or files.get(("pdf", "ticket80mm")) or files.get(("pdf", "ticket58mm"))
+    pdf = files.get(("pdf", "ticket80mm")) if early else (files.get(("pdf", f"ticket{width}mm"))
+        or files.get(("pdf", "ticket80mm")) or files.get(("pdf", "ticket58mm")))
     if not xml or not pdf:
         fail("THERMAL_EVIDENCE_PENDING", "Faltan los archivos aceptados para verificar esta copia.", 409)
     settings = FiscalSettings.from_env()
     try:
-        data = signed_receipt(row, read_artifact(xml, settings), read_artifact(pdf, settings))
+        data = signed_receipt(row, read_artifact(xml, settings), read_artifact(pdf, settings),
+                              require_signature_value=early)
         content = render_receipt(data, presentation, width, environment=row.environment)
     except Exception as error:
         # Third-party PDF, XML and image readers have different decoding exceptions.

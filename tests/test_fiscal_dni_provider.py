@@ -31,7 +31,7 @@ def lookup(tenant, monkeypatch, tmp_path):
     vault = CredentialVault(settings.root, settings.key_file)
     vault.save(user.business_id, user.branch_id, credentials)
     state = SimpleNamespace(settings=settings, user=user, vault=vault, token=credentials.persona_token,
-        number="00000123", check_status=200, checked=[], requests=[], debug=None, lookup_status=200,
+        kind="DNI", number="00000123", check_status=200, checked=[], requests=[], debug=None, lookup_status=200,
         payload={"success": True, "data": {"nombre": "Ana María", "apellido_paterno": "Núñez",
                  "apellido_materno": "Díaz", "domicilio": {"direccion": "Dato descartado"}}},
         verification={"production": False, "personaId": credentials.persona_id, "type": "03", "serie": "B001",
@@ -61,8 +61,8 @@ def lookup(tenant, monkeypatch, tmp_path):
             assert state.debug == 0
             assert method == "GET" and headers["Cache-Control"] == "no-store"
             parsed = urlsplit(path)
-            assert parsed.path == "/personas/persona_synthetic/getDNI"
-            assert parse_qs(parsed.query) == {"dni": [state.number], "personaToken": [state.token]}
+            assert parsed.path == f"/personas/persona_synthetic/get{state.kind}"
+            assert parse_qs(parsed.query) == {state.kind.lower(): [state.number], "personaToken": [state.token]}
             state.requests.append(True)
 
         def getresponse(self):

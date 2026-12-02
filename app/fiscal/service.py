@@ -14,7 +14,7 @@ from ..errors import CodedHTTPException
 from ..models import (CashMovement, CashSession, IdempotencyRecord, Order, OrderPaymentRequest,
                       Payment, PaymentEvidence, Product, utcnow)
 from .config import FiscalSettings, PILOT_REGIME, PILOT_RUC
-from .security import production_credentials
+from .security import issuer_credentials
 from .models import (FiscalArtifact, FiscalConcept, FiscalDocument, FiscalEvent, FiscalIssuer,
                      FiscalJob, FiscalSeries, FiscalTaxProfile)
 from .schemas import DocumentInput, PreviewInput, SettingsInput
@@ -57,7 +57,9 @@ def issuer_for(db: Session, user: AuthContext, *, lock=False) -> FiscalIssuer | 
 
 def allowed_types(issuer: FiscalIssuer) -> list[str]:
     if issuer.environment == "production":
-        return ["01", "03"] if issuer.ruc == PILOT_RUC and issuer.tax_regime == PILOT_REGIME else []
+        if issuer.tax_regime == "NRUS":
+            return ["03"]
+        return ["01", "03"] if issuer.tax_regime in {"RER", "RMT", "GENERAL"} else []
     if issuer.tax_regime == "NRUS":
         return ["03"] if issuer.environment == "development" else ["03", "07", "08"]
     return ["01", "03", "07", "08"] if issuer.tax_regime in {"RER", "RMT", "GENERAL"} else []
@@ -97,19 +99,38 @@ def verify_tax_rate(affectation, rate, reduced_verified, date=None):
         fail("TAX_RATE_NOT_VERIFIED", "La tasa debe ser 18 %, o 10,5 % en 2026 con elegibilidad confirmada", 422)
 
 
+def verify_commercial_treatment(default_affectation, default_rate, profiles):
+    if default_affectation != "10" or any(
+        item["affectation"] != "10" or Decimal(str(item["tax_rate"])) != Decimal(str(default_rate))
+        for item in profiles.values()
+    ):
+        fail("FISCAL_TREATMENT_UNSUPPORTED",
+             "La emisión admite ventas gravadas con una sola tasa de IGV para los productos y el envío.", 422)
+
+
 def save_settings(db: Session, user: AuthContext, data: SettingsInput) -> dict:
     settings = FiscalSettings.from_env()
-    if data.environment == "production" or settings.production_scope:
+    if settings.commercial:
+        if not settings.allows_scope(user.business_id, user.branch_id) or data.environment != "production":
+            fail("FISCAL_SCOPE_INVALID", "Revisa la sucursal del perfil fiscal.", 403)
+        if data.series:
+            fail("FISCAL_SERIES_LINK_REQUIRED", "Edita las series desde Vinculación con APISUNAT.", 422)
+    elif data.environment == "production" or settings.production_scope:
         if (not settings.allows_scope(user.business_id, user.branch_id) or data.environment != "production"
                 or data.ruc != PILOT_RUC or data.tax_regime != PILOT_REGIME
                 or any(item.document_type not in {"01", "03"} for item in data.series)):
             fail("FISCAL_PILOT_SCOPE_MISMATCH", "La configuración no corresponde al emisor del piloto.", 403)
+    elif not data.series:
+        fail("SERIES_CONFIGURATION_REQUIRED", "Indica una serie para el perfil fiscal.", 422)
     if not data.verification_confirmed:
         fail("TAX_PROFILE_CONFIRMATION_REQUIRED", "Confirma los datos y el régimen con evidencia verificable", 422)
     if data.tax_regime != "NRUS":
         verify_tax_rate(data.default_affectation, data.default_tax_rate, data.reduced_rate_verified)
         for profile in data.tax_profiles.values():
             verify_tax_rate(profile.affectation, profile.tax_rate, data.reduced_rate_verified)
+        if settings.commercial:
+            verify_commercial_treatment(data.default_affectation, data.default_tax_rate,
+                                       {key: profile.model_dump() for key, profile in data.tax_profiles.items()})
     ids = [int(key) for key in data.tax_profiles if key != "delivery"] if data.tax_regime != "NRUS" else []
     if ids:
         found = set(db.scalars(select(Product.id).where(Product.id.in_(ids), Product.business_id == user.business_id,
@@ -123,6 +144,18 @@ def save_settings(db: Session, user: AuthContext, data: SettingsInput) -> dict:
         has_documents = db.scalar(select(FiscalDocument.id).where(FiscalDocument.issuer_id == issuer.id).limit(1))
         if has_documents and (data.ruc != issuer.ruc or data.environment != issuer.environment):
             fail("ISSUER_IDENTITY_FROZEN", "Un emisor con comprobantes no puede cambiar de RUC ni ambiente")
+        if settings.commercial:
+            if data.ruc != issuer.ruc and (issuer.provider_token_ciphertext or issuer.development_token_ciphertext
+                    or db.scalar(select(FiscalSeries.id).where(FiscalSeries.issuer_id == issuer.id).limit(1))):
+                fail("ISSUER_IDENTITY_FROZEN", "El RUC del emisor ya tiene una vinculación fiscal.")
+            if data.tax_regime == "NRUS" and issuer.tax_regime != "NRUS":
+                pending = select(FiscalDocument.id).where(FiscalDocument.issuer_id == issuer.id,
+                    FiscalDocument.document_type == "01", FiscalDocument.local_status.notin_(("accepted", "rejected", "exception")))
+                if db.scalar(pending.limit(1)):
+                    fail("FISCAL_PENDING_INVOICES", "Concilia las facturas pendientes antes de cambiar al Nuevo RUS.")
+                for row in db.scalars(select(FiscalSeries).where(FiscalSeries.issuer_id == issuer.id,
+                                      FiscalSeries.document_type == "01", FiscalSeries.enabled.is_(True)).with_for_update()):
+                    row.enabled = False
         issuer.version += 1
     else:
         issuer = FiscalIssuer(business_id=user.business_id, branch_id=user.branch_id, version=1)
@@ -138,18 +171,19 @@ def save_settings(db: Session, user: AuthContext, data: SettingsInput) -> dict:
         setattr(issuer, key, value)
     issuer.verified_at = utcnow()
     db.flush()
-    rows = list(db.scalars(select(FiscalSeries).where(FiscalSeries.issuer_id == issuer.id).with_for_update()))
-    for row in rows:
-        row.enabled = False
-    for requested in data.series:
-        matching = next((row for row in rows if row.environment == issuer.environment and row.ruc == issuer.ruc
-                         and row.document_type == requested.document_type and row.series == requested.series), None)
-        if matching:
-            matching.enabled = requested.enabled
-        else:
-            db.add(FiscalSeries(issuer_id=issuer.id, environment=issuer.environment, ruc=issuer.ruc,
-                                document_type=requested.document_type, series=requested.series,
-                                last_number=0, enabled=requested.enabled))
+    if not settings.commercial:
+        rows = list(db.scalars(select(FiscalSeries).where(FiscalSeries.issuer_id == issuer.id).with_for_update()))
+        for row in rows:
+            row.enabled = False
+        for requested in data.series:
+            matching = next((row for row in rows if row.environment == issuer.environment and row.ruc == issuer.ruc
+                             and row.document_type == requested.document_type and row.series == requested.series), None)
+            if matching:
+                matching.enabled = requested.enabled
+            else:
+                db.add(FiscalSeries(issuer_id=issuer.id, environment=issuer.environment, ruc=issuer.ruc,
+                                    document_type=requested.document_type, series=requested.series,
+                                    last_number=0, enabled=requested.enabled))
     db.add(FiscalTaxProfile(issuer_id=issuer.id, revision=issuer.version,
                            snapshot=profile_data(issuer), verified_by=user.user_id))
     db.flush()
@@ -168,7 +202,10 @@ def scoped_order(db: Session, user: AuthContext, order_id: int, *, lock=False) -
 def visible_documents(user: AuthContext):
     query = select(FiscalDocument).where(FiscalDocument.business_id == user.business_id,
                                         FiscalDocument.branch_id == user.branch_id)
-    if FiscalSettings.from_env().production_scope:
+    settings = FiscalSettings.from_env()
+    if settings.commercial:
+        query = query.where(FiscalDocument.environment == "production")
+    elif settings.production_scope:
         query = query.where(FiscalDocument.environment == "production", FiscalDocument.ruc == PILOT_RUC)
     return query
 
@@ -266,7 +303,13 @@ def sale_snapshot(db: Session, issuer: FiscalIssuer, order: Order, data: Preview
     if (sum(gross, ZERO) != money(order.subtotal) or discount < ZERO or discount > sum(gross, ZERO)
             or money(order.total) != sum(gross, ZERO) - discount + money(order.delivery_fee)):
         fail("SALE_TOTAL_INCONSISTENT", "Los conceptos y el total guardado del pedido no coinciden", 422)
-    shares = allocations(discount, gross)
+    if discount > ZERO and discount == money(order.promotion_discount or ZERO):
+        # The POS froze these discounts against specific products at checkout.
+        shares = [money(item.promotion_discount or ZERO) for item in items]
+        if sum(shares, ZERO) != discount or any(share < ZERO or share > value for share, value in zip(shares, gross)):
+            fail("SALE_TOTAL_INCONSISTENT", "El descuento de la promoción no coincide con las líneas del pedido.", 422)
+    else:
+        shares = allocations(discount, gross)
     lines = []
     for item, value, share in zip(items, gross, shares):
         profile = sale_tax_profile(issuer, str(item.product_id))
@@ -374,16 +417,19 @@ def prepare_preview(db: Session, user: AuthContext, data: PreviewInput, *, lock=
     if not issuer or not issuer.verified_at:
         fail("ISSUER_NOT_CONFIGURED", "Configura y confirma los datos fiscales de esta sucursal", 422)
     settings = FiscalSettings.from_env()
-    if issuer.environment == "production" or settings.production_scope:
+    issues = []
+    if issuer.environment == "production" or settings.hosted:
         if not settings.matches_issuer(issuer):
-            fail("FISCAL_PILOT_SCOPE_MISMATCH", "El emisor no corresponde al piloto.", 403)
+            fail("FISCAL_PILOT_SCOPE_MISMATCH", "El emisor no corresponde a esta sucursal.", 403)
         if not settings.production_issuance_enabled:
-            fail("FISCAL_PILOT_PAUSED", "La emisión de nuevos comprobantes está pausada.", 409)
-        try:
-            production_credentials(issuer.provider_persona_id)
-        except ValueError:
-            fail("FISCAL_PRODUCTION_CREDENTIAL_REQUIRED", "Verifica la conexión de este emisor.", 409)
-        if data.document_type == "03" and not data.customer.document_number:
+            issues.append({"code": "FISCAL_PILOT_PAUSED",
+                           "message": "Puedes revisar los importes. La emisión está pausada."})
+        else:
+            try:
+                issuer_credentials(issuer)
+            except ValueError:
+                fail("FISCAL_PRODUCTION_CREDENTIAL_REQUIRED", "Verifica la conexión de este emisor.", 409)
+        if settings.production_scope and data.document_type == "03" and not data.customer.document_number:
             fail("FISCAL_PILOT_BUYER_REQUIRED", "Ingresa el documento del cliente para la boleta del piloto.", 422)
     elif issuer.environment not in {"mock", "development"}:
         fail("PRODUCTION_DISABLED", "La emisión de producción está deshabilitada", 403)
@@ -408,7 +454,6 @@ def prepare_preview(db: Session, user: AuthContext, data: PreviewInput, *, lock=
     snapshot["series_id"] = candidates[0].id
     snapshot["series"] = candidates[0].series
     snapshot["environment"] = issuer.environment
-    issues = []
     try:
         ensure_provider_contract(snapshot)
     except CodedHTTPException as error:
@@ -453,7 +498,7 @@ def create_document(db: Session, user: AuthContext, data: DocumentInput, key: st
     preview = prepare_preview(db, user, data, lock=True)
     if not preview["emission_allowed"]:
         issue = preview["issues"][0]
-        fail(issue["code"], issue["message"], 422)
+        fail(issue["code"], issue["message"], 409 if issue["code"] == "FISCAL_PILOT_PAUSED" else 422)
     if preview["preview_hash"] != data.preview_hash:
         fail("PREVIEW_EXPIRED", "Los datos fiscales cambiaron; revisa una nueva vista previa")
     snapshot = preview["snapshot"]
@@ -489,13 +534,17 @@ def create_document(db: Session, user: AuthContext, data: DocumentInput, key: st
 
 
 def serialize_document(db: Session, document: FiscalDocument) -> dict:
-    from .thermal_receipts import reserved_presentation
-    artifacts = list(db.scalars(select(FiscalArtifact).where(FiscalArtifact.document_id == document.id)))
-    presentation = reserved_presentation(db, document)
+    from .thermal_receipts import reserved_thermal_width, ticket_pending
+    artifacts = db.execute(select(FiscalArtifact.id, FiscalArtifact.kind, FiscalArtifact.format,
+        FiscalArtifact.media_type).where(FiscalArtifact.document_id == document.id)).all()
+    width = reserved_thermal_width(db, document)
     files = {(file.kind, file.format) for file in artifacts}
-    thermal_available = bool(presentation and document.environment in {"development", "production"} and
-        document.local_status == "accepted" and document.provider_status == "ACEPTADO" and ("xml", "") in files
-        and files.intersection({("pdf", "ticket58mm"), ("pdf", "ticket80mm")}))
+    accepted = document.local_status == "accepted" and document.provider_status == "ACEPTADO"
+    thermal_available = bool(width and document.environment in {"development", "production"} and ("xml", "") in files
+        and (accepted and files.intersection({("pdf", "ticket58mm"), ("pdf", "ticket80mm")})
+             or ticket_pending(document) and ("pdf", "ticket80mm") in files))
+    if document.local_status != "accepted":
+        artifacts = [file for file in artifacts if file.kind != "pdf"]
     return {"id": document.id, "order_id": document.order_id, "document_type": document.document_type,
             "series": document.series, "number": document.number, "file_name": document.file_name,
             "environment": document.environment, "local_status": document.local_status,
@@ -505,8 +554,9 @@ def serialize_document(db: Session, document: FiscalDocument) -> dict:
             "artifacts": [{"id": artifact.id, "kind": artifact.kind, "format": artifact.format,
                 "media_type": artifact.media_type,
                 "download_url": f"/api/v1/fiscal/documents/{document.id}/artifacts/{artifact.id}"} for artifact in artifacts],
-            "snapshot": document.snapshot, "pos_thermal_available": thermal_available,
-            "pos_thermal_width_mm": presentation["width"] if presentation else None}
+            "snapshot": document.snapshot, "print_wait_supported": document.environment in {"production", "development"},
+            "pos_thermal_available": thermal_available,
+            "pos_thermal_width_mm": width}
 
 
 def enqueue_reconcile(db: Session, user: AuthContext, document: FiscalDocument) -> FiscalDocument:

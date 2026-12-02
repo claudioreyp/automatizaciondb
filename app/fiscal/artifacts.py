@@ -60,7 +60,7 @@ def read_artifact(record, settings):
                 or hashlib.sha256(content).hexdigest() != record.sha256):
             raise ValueError("ARTIFACT_INTEGRITY_ERROR")
         return content
-    if settings.production_scope:
+    if settings.hosted:
         raise ValueError("INVALID_PRODUCTION_ARTIFACT")
     return ArtifactStore(settings.root, settings.max_artifact_bytes).read(record.storage_path, record.sha256)
 
