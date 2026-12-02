@@ -26,6 +26,21 @@ def create_identity(directory: Path) -> x509.Certificate:
         subprocess.run(["icacls", str(directory), "/inheritance:r", "/grant:r",
                         f"*{sid}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F",
                         "*S-1-5-32-544:(OI)(CI)F"], check=True, capture_output=True)
+    cert, key = generate_identity()
+    files = {
+        "private-key.pem": key.private_bytes(serialization.Encoding.PEM,
+                                             serialization.PrivateFormat.PKCS8,
+                                             serialization.NoEncryption()),
+        "digital-certificate.txt": cert.public_bytes(serialization.Encoding.PEM),
+    }
+    for filename, data in files.items():
+        descriptor = os.open(directory / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(data)
+    return cert
+
+
+def generate_identity() -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     name = x509.Name([
         x509.NameAttribute(x509.NameOID.ORGANIZATION_NAME, "Escalar AI POS"),
@@ -43,17 +58,7 @@ def create_identity(directory: Path) -> x509.Certificate:
                            critical=True)
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
             .sign(key, hashes.SHA256()))
-    files = {
-        "private-key.pem": key.private_bytes(serialization.Encoding.PEM,
-                                             serialization.PrivateFormat.PKCS8,
-                                             serialization.NoEncryption()),
-        "digital-certificate.txt": cert.public_bytes(serialization.Encoding.PEM),
-    }
-    for filename, data in files.items():
-        descriptor = os.open(directory / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as target:
-            target.write(data)
-    return cert
+    return cert, key
 
 
 if __name__ == "__main__":

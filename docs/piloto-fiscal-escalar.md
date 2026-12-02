@@ -61,6 +61,12 @@ Para imprimir durante el estado pendiente, el piloto coteja el XML firmado y el 
 
 Los archivos de producción y sus hashes se guardan en PostgreSQL. [Estados y archivos de APISUNAT](https://docs.apisunat.com/api-rest/documents) · [Consulta pública](https://apisunat.com/buscar)
 
+## Impresión directa con QZ Tray en el piloto
+
+El servicio aislado usa `QZ_PILOT_WRAP_KEY`, un secreto aleatorio propio generado y conservado en Render. Con la versión del firmador desplegada y esa variable configurada, ejecutar una vez `python -m app.pilot_qz_identity provision` en la Shell privada de **escalar-fiscal-piloto-api**. El comando comprueba el servicio, la base y la sucursal. Genera la pareja RSA en el servidor y conserva la privada cifrada en el esquema dedicado `escalar_qz` de la base del piloto. Devuelve únicamente la huella pública SHA-256. Repetir el comando valida la misma identidad.
+
+Contrastar esa huella con Configuración → Impresión antes de activar la estación. Los reinicios reutilizan la identidad guardada. Conservar el secreto de cifrado entre despliegues y respaldar el esquema junto a la base. Si faltan datos o falla el descifrado, recuperar el secreto y registro correspondientes antes de volver a imprimir. Las credenciales de producción de APISUNAT y los correlativos se administran por separado.
+
 ## Pausa, restauración y reversión
 
 ### Retirada del piloto al integrar la facturación en el POS operativo

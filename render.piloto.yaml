@@ -28,6 +28,8 @@ services:
         generateValue: true
       - key: AUTH_ADMIN_SECRET
         generateValue: true
+      - key: QZ_PILOT_WRAP_KEY
+        generateValue: true
       - key: CORS_ORIGINS
         value: https://escalar-fiscal-piloto.vercel.app
       - key: POS_PUBLIC_BASE_URL

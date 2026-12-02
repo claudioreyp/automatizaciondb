@@ -19,7 +19,7 @@ for name in ("SUPABASE_URL", "SUPABASE_JWT_SECRET", "SUPABASE_JWKS_URL", "SUPABA
 os.environ["DEVICE_AUTH_SECRET"] = "isolated-device-key-for-member-tests"
 os.environ["SMTP_HOST"] = ""
 os.environ["AUTH_ADMIN_SECRET"] = "isolated-password-operation-secret-for-tests"
-for name in ("QZ_TRAY_CERTIFICATE", "QZ_TRAY_PRIVATE_KEY", "QZ_TRAY_CERTIFICATE_FILE", "QZ_TRAY_PRIVATE_KEY_FILE"):
+for name in ("QZ_TRAY_CERTIFICATE", "QZ_TRAY_PRIVATE_KEY", "QZ_TRAY_CERTIFICATE_FILE", "QZ_TRAY_PRIVATE_KEY_FILE", "QZ_PILOT_WRAP_KEY"):
     os.environ[name] = ""  # Tests must never read the local printing identity.
 
 import pytest

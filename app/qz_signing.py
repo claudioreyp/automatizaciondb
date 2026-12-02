@@ -25,6 +25,7 @@ class QzSigningSettings(BaseSettings):
     qz_tray_private_key: SecretStr = SecretStr("")
     qz_tray_certificate_file: str = ""
     qz_tray_private_key_file: str = ""
+    qz_pilot_wrap_key: SecretStr = SecretStr("")
     environment: str = "development"
     qz_require_signing: bool = False
     qz_tray_trust_mode: Literal["compatible", "official"] = "compatible"
@@ -122,6 +123,11 @@ def _identity():
         raise HTTPException(503, "QZ Tray signing configuration is invalid") from None
     certificate = _pem(config.qz_tray_certificate, config.qz_tray_certificate_file)
     key = _pem(config.qz_tray_private_key, config.qz_tray_private_key_file)
+    if config.qz_pilot_wrap_key.get_secret_value():
+        if certificate or key:
+            raise HTTPException(503, "QZ Tray signing configuration has conflicting sources")
+        from .pilot_qz_identity import load_pilot_pair
+        certificate, key = load_pilot_pair(config.qz_pilot_wrap_key)
     if bool(certificate) != bool(key):
         raise HTTPException(503, "QZ Tray signing configuration is incomplete")
     if not certificate:
