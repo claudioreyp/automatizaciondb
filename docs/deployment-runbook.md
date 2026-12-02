@@ -296,6 +296,14 @@ PWA, a clean workstation, macOS and Linux remain pending the issued certificate
 and coordinated activation. Do not attribute prior self-signed evidence to this
 official transition or claim that every device is already authorized.
 
+## APISUNAT for restaurant branches
+
+1. Apply the additive fiscal migrations through `fiscal_commercial_links` with the migration role. Keep the commercial API in `ENVIRONMENT=production` on PostgreSQL. Set `FISCAL_COMMERCIAL_ENABLED=true`, keep the local and pilot flags off, and store an independently generated Fernet key in the API secret `FISCAL_COMMERCIAL_LINK_KEY`. Preserve that key with the database backup. Each encrypted token is bound to its environment, restaurant, branch, RUC and personaId.
+2. Enable the issuer and its series in the intended APISUNAT environment. The owner signs in to the restaurant POS, selects the branch and opens **Configuración → SUNAT**. Save the RUC, legal name, fiscal address, ubigeo and verified regime. In **Vincular con APISUNAT**, select the environment, enter that company's personaId and personaToken, confirm its RUC against the provider portal, and verify the series. Use a dedicated series for each branch and issuing system, including the pilot. The provider's numbering check authenticates the credential and reads the last number. An empty history returns a suggested first number.
+3. Desarrollo provides a synthetic preview in Settings. Caja uses the verified Producción link when `FISCAL_COMMERCIAL_ISSUANCE_ENABLED=true`. Nuevo RUS offers boleta. RER, RMT and General also offer factura with an active F series. The sales note remains available. A cashier can print or save an existing document from the order. **Imprimir** uses the workstation's configured QZ printer and paper.
+4. This release supports paid sales in PEN. Nuevo RUS accepts an anonymous buyer or DNI subject to the identification rules. In the other supported regimes the products and delivery must share a single taxable rate. The software accepts 18%, or 10.5% for eligible sales in 2026 after explicit confirmation.
+5. To pause new issues, set `FISCAL_COMMERCIAL_ISSUANCE_ENABLED=false` and redeploy the API. The worker can continue status reconciliation and file retrieval. Check pending or uncertain sends by their existing series and number. For an application rollback, retain the applied migrations, fiscal records, counters and encryption key. Keep sending paused until outstanding documents have been reconciled with APISUNAT.
+
 ## Safe rollback
 
 Render keeps the last healthy instance serving traffic when build or
