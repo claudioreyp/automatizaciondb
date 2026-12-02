@@ -33,11 +33,33 @@ from app.fiscal.thermal_receipts import (sample_receipt, ThermalPreviewInput, th
 from app.fiscal.thermal_source import signed_receipt
 from app.models import BranchSettings, Order, OrderItem, Payment, StaffMember
 from app.receipt_branding import rasterize_logo
-from test_fiscal_core import actor, configured, sale, reserve, settings_body  # existing isolated fixtures
+from test_fiscal_core import actor, configured, fiscal_client, sale, reserve, settings_body  # existing isolated fixtures
 
 
 SAMPLE_CODE = "20100070970|01|F001|00000004|4.58|30.00|2026-11-28 13:30:48|6|20100070970|TW9ja0RpZ2VzdA=="
 SUNAT_CODE = SAMPLE_CODE.replace(" 13:30:48", "")
+
+
+def test_receipt_printer_uses_current_branch_settings_even_for_an_existing_document(fiscal_client, actor, sale):
+    with SessionLocal.begin() as db:
+        row, _ = reserve(db, actor, sale)
+        endpoint = f"/api/v1/fiscal/documents/{row.id}/receipt-printer"
+    baseline = fiscal_client.get(endpoint)
+    assert baseline.status_code == 200
+    assert baseline.json() == {"branch_id": actor.branch_id, "printer_name": None,
+                               "paper_width_mm": 80, "copies": 1, "print_language": "pixel"}
+    with SessionLocal.begin() as db:
+        settings = db.scalar(select(BranchSettings).where(BranchSettings.branch_id == actor.branch_id))
+        if settings is None:
+            settings = BranchSettings(business_id=actor.business_id, branch_id=actor.branch_id)
+            db.add(settings)
+        settings.advanced_printing = True
+        settings.printer_config = {"printer_name": "Caja", "paper_width_mm": 58, "copies": 2, "print_language": "escpos"}
+    response = fiscal_client.get(endpoint)
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.json() == {"branch_id": actor.branch_id, "printer_name": "Caja",
+                               "paper_width_mm": 58, "copies": 2, "print_language": "escpos"}
+    assert fiscal_client.get("/api/v1/fiscal/documents/missing/receipt-printer").status_code == 404
 
 
 def embedded_pdf(qr):

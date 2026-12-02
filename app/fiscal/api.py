@@ -11,6 +11,9 @@ from starlette.concurrency import run_in_threadpool
 
 from ..auth import AuthContext, get_current_user, require_active_scope
 from ..database import get_db
+from ..models import BranchSettings
+from ..pos_printing import local_printer_config
+from ..printing_settings import thermal_device_options
 from . import service
 from .artifacts import read_artifact, spool_email
 from .config import FiscalSettings
@@ -168,6 +171,19 @@ def thermal_sample(body: ThermalPreviewInput, user: AuthContext = Depends(fiscal
 @router.get("/documents/{document_id}/thermal/{width}")
 def thermal(document_id: str, width: int, user: AuthContext = Depends(fiscal_sales_user), db: Session = Depends(get_db)):
     return thermal_pdf_response(db, sales_document(db, user, document_id), width)
+
+
+@router.get("/documents/{document_id}/receipt-printer")
+def receipt_printer(document_id: str, response: Response, user: AuthContext = Depends(fiscal_sales_user),
+                    db: Session = Depends(get_db)):
+    row = sales_document(db, user, document_id)
+    settings = db.scalar(select(BranchSettings).where(
+        BranchSettings.business_id == row.business_id, BranchSettings.branch_id == row.branch_id))
+    config = settings.printer_config if settings and isinstance(settings.printer_config, dict) else {}
+    direct = local_printer_config(settings)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"branch_id": row.branch_id, "printer_name": direct["printer_name"].strip() if direct else None,
+            **thermal_device_options(config)}
 
 
 def pilot_ready(settings, issuer):

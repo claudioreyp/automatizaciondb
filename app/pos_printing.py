@@ -20,7 +20,7 @@ from .models import (
     Branch, BranchSettings, Business, DiningArea, KitchenTicket, Membership, Order, Payment,
     PrintJob, RestaurantTable, StaffMember, utcnow,
 )
-from .printing_settings import printing_json
+from .printing_settings import printing_json, thermal_device_options
 from .receipt_branding import freeze_customer_template
 
 logger = logging.getLogger(__name__)
@@ -404,15 +404,11 @@ def build_print_payload(db: Session, order: Order, ticket: KitchenTicket | None,
         created_by_name=author, table_name=context.get("table_name"),
         items=effective_ticket_items(ticket),
     ) if ticket else None
-    configured_copies = config.get("copies", 1)
-    copies = max(1, min(5, configured_copies)) if type(configured_copies) is int else 1
     if kind == "customer_receipt" and not frozen_template:
         template = freeze_customer_template(branch, template)
     return PrintPayload(
         printer_name=config["printer_name"].strip(),
-        print_language="escpos" if config.get("print_language") == "escpos" else "pixel",
-        paper_width_mm=58 if config.get("paper_width_mm") == 58 else 80,
-        copies=copies, template=printing_json(
+        **thermal_device_options(config), template=printing_json(
             "customer_ticket_template" if kind == "customer_receipt" else "kitchen_ticket_template", template),
         business=PrintBusiness(id=business.id, name=business.name,
                                currency=business.currency, timezone=business.timezone),
