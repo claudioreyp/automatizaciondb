@@ -491,14 +491,17 @@ def create_document(db: Session, user: AuthContext, data: DocumentInput, key: st
 
 
 def serialize_document(db: Session, document: FiscalDocument) -> dict:
-    from .thermal_receipts import reserved_thermal_width
+    from .thermal_receipts import reserved_thermal_width, ticket_pending
     artifacts = db.execute(select(FiscalArtifact.id, FiscalArtifact.kind, FiscalArtifact.format,
         FiscalArtifact.media_type).where(FiscalArtifact.document_id == document.id)).all()
     width = reserved_thermal_width(db, document)
     files = {(file.kind, file.format) for file in artifacts}
-    thermal_available = bool(width and document.environment in {"development", "production"} and
-        document.local_status == "accepted" and document.provider_status == "ACEPTADO" and ("xml", "") in files
-        and files.intersection({("pdf", "ticket58mm"), ("pdf", "ticket80mm")}))
+    accepted = document.local_status == "accepted" and document.provider_status == "ACEPTADO"
+    thermal_available = bool(width and document.environment in {"development", "production"} and ("xml", "") in files
+        and (accepted and files.intersection({("pdf", "ticket58mm"), ("pdf", "ticket80mm")})
+             or ticket_pending(document) and ("pdf", "ticket80mm") in files))
+    if document.local_status != "accepted":
+        artifacts = [file for file in artifacts if file.kind != "pdf"]
     return {"id": document.id, "order_id": document.order_id, "document_type": document.document_type,
             "series": document.series, "number": document.number, "file_name": document.file_name,
             "environment": document.environment, "local_status": document.local_status,
@@ -508,7 +511,7 @@ def serialize_document(db: Session, document: FiscalDocument) -> dict:
             "artifacts": [{"id": artifact.id, "kind": artifact.kind, "format": artifact.format,
                 "media_type": artifact.media_type,
                 "download_url": f"/api/v1/fiscal/documents/{document.id}/artifacts/{artifact.id}"} for artifact in artifacts],
-            "snapshot": document.snapshot, "print_wait_supported": document.environment == "production",
+            "snapshot": document.snapshot, "print_wait_supported": document.environment in {"production", "development"},
             "pos_thermal_available": thermal_available,
             "pos_thermal_width_mm": width}
 

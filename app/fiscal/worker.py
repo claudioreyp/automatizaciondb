@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import logging
 import os
 import random
 import secrets
@@ -12,6 +13,8 @@ from .print_updates import notify_print_update
 from .security import CredentialVault, issuer_credentials, sanitize
 from .transport import ApiSunatClient, MockApiSunatClient, ProviderError
 from .artifacts import ArtifactStore, download_provider_artifact
+
+logger = logging.getLogger(__name__)
 
 # Seconds after a successful PENDIENTE read. Only the read is repeated, never sendBill.
 _PILOT_PENDING_DELAYS = (1,) * 20 + (2, 4, 8, 16, 32, 60) + (120,) * 5 + (300,)
@@ -45,7 +48,7 @@ def _provider(document, settings, *, issuer=None, http_client=None):
         credentials = vault.load(document.business_id, document.branch_id)
     except ValueError:
         raise ProviderError("FISCAL_CREDENTIAL_UNAVAILABLE", not_sent=True) from None
-    return ApiSunatClient(credentials, settings=settings)
+    return ApiSunatClient(credentials, settings=settings, client=http_client)
 
 
 def _body(document):
@@ -138,7 +141,7 @@ def claim_job(session_factory, settings: FiscalSettings, *, artifacts_only=None,
 
 
 def run_once(session_factory, provider_factory=None, settings=None, *, artifacts_only=None,
-             on_next_due=None, on_artifacts_queued=None, http_client=None):
+             on_next_due=None, on_artifacts_queued=None, on_pending_ticket=None, http_client=None):
     settings = settings or FiscalSettings.from_env()
     claim = claim_job(session_factory, settings, artifacts_only=artifacts_only, on_next_due=on_next_due)
     if claim is None:
@@ -196,7 +199,7 @@ def run_once(session_factory, provider_factory=None, settings=None, *, artifacts
         # Application exceptions after beginning a send can hide its result, too.
         error = ProviderError("LOCAL_PROCESSING_FAILED", outcome_unknown=kind == "send")
 
-    artifacts_queued = False
+    artifacts_queued = probe_ticket = False
     with session_factory.begin() as db:
         job = db.scalar(select(FiscalJob).where(FiscalJob.id == job_id).with_for_update())
         current = db.scalar(select(FiscalDocument).where(FiscalDocument.id == document_id).with_for_update())
@@ -220,7 +223,7 @@ def run_once(session_factory, provider_factory=None, settings=None, *, artifacts
         if error:
             job.last_error_code = error.code
             failed_attempts = job.attempts
-            if settings.production_scope and kind == "poll" and error.retryable:
+            if (settings.production_scope or settings.development_network_allowed) and kind == "poll" and error.retryable:
                 # Status may legitimately stay pending through several successful reads.
                 failed_attempts = 1
                 previous = db.scalars(select(FiscalAttempt.outcome).where(
@@ -265,7 +268,10 @@ def run_once(session_factory, provider_factory=None, settings=None, *, artifacts
             _apply_state(current, result)
             _event(db, current, "provider_status", {"status": current.provider_status})
             if current.provider_status == "PENDIENTE":
-                pilot_poll = bool(settings.production_scope and current.provider_document_id)
+                pilot_poll = bool(current.provider_document_id and (settings.production_scope
+                                  or current.environment == "development" and settings.development_network_allowed))
+                probe_ticket = bool(current.environment in {"development", "production"}
+                                    and current.document_type in {"01", "03"} and result.get("xml"))
                 if not pilot_poll and job.attempts >= settings.max_attempts:
                     job.status = "manual_review"
                     job.last_error_code = "PENDING_REVIEW_REQUIRED"
@@ -291,6 +297,18 @@ def run_once(session_factory, provider_factory=None, settings=None, *, artifacts
         on_artifacts_queued()
     if print_state_changed:
         notify_print_update(document_id)
+    if probe_ticket:
+        def probe():
+            # Early downloads must not use up the sender's HTTP connection pool.
+            reader = (ApiSunatClient(provider.credentials, settings=settings)
+                      if on_pending_ticket and provider_factory is None and isinstance(provider, ApiSunatClient)
+                      else provider)
+            return save_pending_ticket(session_factory, document_id, document.provider_document_id,
+                                       result, reader, settings)
+        if on_pending_ticket is None:
+            probe()
+        else:
+            on_pending_ticket(document_id, probe)
     return True
 
 
@@ -308,6 +326,58 @@ def _apply_state(document, result):
             except (OverflowError, OSError, ValueError):
                 # An invalid optional timestamp cannot erase an accepted/rejected state.
                 document.notes = [*document.notes, {"code": "INVALID_PROVIDER_TIMESTAMP", "field": key}]
+
+
+def _download_link(url, settings):
+    hosts = {"back.apisunat.com", "apisunat.com", "www.apisunat.com", "cdn.apisunat.com"}
+    hosts.update(host.strip() for host in os.getenv("FISCAL_ARTIFACT_ALLOWED_HOSTS", "").split(",") if host.strip())
+    return download_provider_artifact(url, allowed_hosts=hosts, max_bytes=settings.max_artifact_bytes)
+
+
+def save_pending_ticket(session_factory, document_id, provider_id, metadata, provider, settings):
+    """Publish the reconciled XML/PDF pair atomically while the same provider ID is pending."""
+    from .thermal_receipts import reserved_thermal_width
+    from .thermal_source import signed_receipt
+
+    def still_pending(row):
+        return (row is not None and row.local_status == "pending" and row.provider_status == "PENDIENTE"
+                and row.provider_document_id == provider_id and row.environment in {"development", "production"}
+                and row.file_name == metadata.get("fileName"))
+
+    def has_evidence(db):
+        return db.scalar(select(FiscalArtifact.id).where(FiscalArtifact.document_id == document_id,
+            FiscalArtifact.kind == "pdf", FiscalArtifact.format == "ticket80mm")) is not None
+
+    with session_factory() as db:
+        row = db.get(FiscalDocument, document_id)
+        if (not still_pending(row) or metadata.get("status") != "PENDIENTE" or not metadata.get("xml")
+                or has_evidence(db) or not reserved_thermal_width(db, row)):
+            return
+        db.expunge(row)
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fiscal-early-pdf") as pool:
+            pending_pdf = pool.submit(provider.get_pdf, provider_id, "ticket80mm", row.file_name)
+            xml = _download_link(metadata["xml"], settings)
+            pdf = pending_pdf.result()
+        signed_receipt(row, xml, pdf, require_signature_value=True)
+    except ProviderError as error:
+        # Some files are still being generated. Keep the ordinary status job independent.
+        return error.retry_at
+    except Exception as error:
+        logger.info("FISCAL_PENDING_TICKET_UNVERIFIED (%s)", type(error).__name__)
+        return
+
+    store = ArtifactStore(settings.root, settings.max_artifact_bytes)
+    with session_factory.begin() as db:
+        current = db.scalar(select(FiscalDocument).where(FiscalDocument.id == document_id).with_for_update())
+        if not still_pending(current) or has_evidence(db):
+            return
+        for kind, fmt, data, mime in (("xml", "", xml, "application/zip" if xml.startswith(b"PK") else "application/xml"),
+                                      ("pdf", "ticket80mm", pdf, "application/pdf")):
+            db.add(_artifact_row(store, current, kind, data, fmt, mime))
+        current.version += 1
+        _event(db, current, "thermal_ticket_ready_pending", {"width": 80})
+    notify_print_update(document_id)
 
 
 def save_artifacts(session_factory, document_id, provider, settings=None):
@@ -343,15 +413,11 @@ def save_artifacts(session_factory, document_id, provider, settings=None):
         metadata = accepted_metadata or provider.get_by_id(document.provider_document_id)
         if metadata.get("fileName") != document.file_name or metadata.get("status") != document.provider_status:
             raise ProviderError("PROVIDER_DOCUMENT_MISMATCH")
-        # cdn.apisunat.com was returned by the real DEV getById XML/CDR contract.
-        allowed = {"back.apisunat.com", "apisunat.com", "www.apisunat.com", "cdn.apisunat.com"}
-        # Additional hosts must be explicitly checked and configured by the server administrator.
-        allowed.update(host.strip() for host in os.getenv("FISCAL_ARTIFACT_ALLOWED_HOSTS", "").split(",") if host.strip())
 
     incomplete = None
     def download_link(kind):
         try:
-            return download_provider_artifact(metadata[kind], allowed_hosts=allowed, max_bytes=settings.max_artifact_bytes)
+            return _download_link(metadata[kind], settings)
         except ProviderError as error:
             if accepted_metadata and error.code == "ARTIFACT_DOWNLOAD_FAILED":
                 # A temporary URL can expire. Retry with a fresh authenticated getById.
@@ -432,7 +498,7 @@ def _recent_accepted_metadata(db, document, settings):
     return None
 
 
-def _store_row(session_factory, store, document, kind, content, format, media_type):
+def _artifact_row(store, document, kind, content, format, media_type):
     if document.environment == "production":
         if not isinstance(content, bytes) or not content or len(content) > store.max_bytes:
             raise ProviderError("INVALID_ARTIFACT_SIZE")
@@ -440,6 +506,10 @@ def _store_row(session_factory, store, document, kind, content, format, media_ty
                   "byte_size": len(content)}
     else:
         values = store.put(document.business_id, document.branch_id, document.id, kind, content, format)
+    return FiscalArtifact(document_id=document.id, kind=kind, format=format, media_type=media_type, **values)
+
+
+def _store_row(session_factory, store, document, kind, content, format, media_type):
     with session_factory.begin() as db:
         # Serialize artifact registration per document; content files are create-only.
         db.scalar(select(FiscalDocument).where(FiscalDocument.id == document.id).with_for_update())
@@ -447,6 +517,6 @@ def _store_row(session_factory, store, document, kind, content, format, media_ty
                          FiscalArtifact.kind == kind, FiscalArtifact.format == format))
         if row is not None:
             return
-        db.add(FiscalArtifact(document_id=document.id, kind=kind, format=format, media_type=media_type, **values))
+        db.add(_artifact_row(store, document, kind, content, format, media_type))
     if document.local_status == "accepted" and kind in {"xml", "pdf"}:
         notify_print_update(document.id)

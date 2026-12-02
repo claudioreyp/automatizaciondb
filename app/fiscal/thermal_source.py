@@ -82,7 +82,7 @@ def line_tax_group(line, nrus):
     return (scheme, rate), base, amount
 
 
-def signed_receipt(row, xml, pdf):
+def signed_receipt(row, xml, pdf, *, require_signature_value=False):
     root = xml_root(xml)
     if root.tag != "{urn:oasis:names:specification:ubl:schema:xsd:Invoice-2}Invoice":
         raise ValueError("Tipo UBL no admitido")
@@ -117,6 +117,15 @@ def signed_receipt(row, xml, pdf):
     if hour:
         printed_date += "   " + time.fromisoformat(hour).strftime("%H:%M:%S")
     ds = "{http://www.w3.org/2000/09/xmldsig#}"
+    if require_signature_value:
+        # For early printing we rely on the authenticated provider's signed XML.
+        # A digest in an unsigned draft is not enough, even when its QR matches.
+        reference = root.findall(f".//{ds}Signature")
+        if len(reference) != 1:
+            raise ValueError("Firma XML ausente o ambigua")
+        signature = "".join(required(reference[0], f"{ds}SignatureValue").split())
+        if not base64.b64decode(signature, validate=True):
+            raise ValueError("Falta el valor de firma del emisor")
     digests = root.findall(f".//{ds}Signature/{ds}SignedInfo/{ds}Reference[@URI='']/{ds}DigestValue")
     if len(digests) != 1 or not digests[0].text:
         raise ValueError("Falta referencia firmada al comprobante")

@@ -273,7 +273,7 @@ def create(body: DocumentInput, idempotency_key: str = Header(alias="Idempotency
         if document is None:
             service.fail("FISCAL_RESERVATION_CONFLICT", "La venta o numeración ya está reservada; consulta los comprobantes")
     else:
-        if document.environment == "production" and document.local_status == "queued":
+        if document.environment in {"production", "development"} and document.local_status == "queued":
             wake_pilot_worker()
     return service.serialize_document(db, document)
 
@@ -324,10 +324,12 @@ async def wait_for_print(document_id: str, response: Response, user: AuthContext
             state = result["local_status"]
             if not result["print_wait_supported"] or state not in {"queued", "sending", "pending", "accepted"}:
                 return result
+            if result["pos_thermal_available"]:
+                return result
             if state == "accepted":
                 has_pdf = any(file["kind"] == "pdf" and file["media_type"] == "application/pdf"
                               for file in result["artifacts"])
-                if result["pos_thermal_available"] or has_pdf:
+                if has_pdf:
                     return result
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -356,7 +358,7 @@ def reconcile(document_id: str, idempotency_key: str = Header(alias="Idempotency
     result = service.serialize_document(db, row)
     service.save_operation_receipt(db, user, scope, idempotency_key, fingerprint, result)
     db.commit()
-    if row.environment == "production":
+    if row.environment in {"production", "development"}:
         wake_pilot_worker()
     return result
 
@@ -373,7 +375,7 @@ def update_tax_treatment(body: TaxTreatmentInput, user: AuthContext = Depends(fi
 def artifact(document_id: str, artifact_id: str, user: AuthContext = Depends(fiscal_sales_user), db: Session = Depends(get_db)):
     row = sales_document(db, user, document_id)
     record = db.scalar(select(FiscalArtifact).where(FiscalArtifact.id == artifact_id, FiscalArtifact.document_id == row.id))
-    if not record:
+    if not record or (record.kind == "pdf" and row.local_status != "accepted"):
         service.fail("FISCAL_ARTIFACT_NOT_FOUND", "Archivo todavía no disponible", 404)
     configuration = FiscalSettings.from_env()
     try:

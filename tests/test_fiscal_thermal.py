@@ -472,3 +472,96 @@ def test_status_wake_after_durable_terminal_transition_only(accepted_ticket, tmp
     with SessionLocal() as db:
         attempts = list(db.scalars(select(FiscalAttempt).where(FiscalAttempt.document_id == doc_id)))
         assert len(attempts) == 2 and all(attempt.request["documentId"] == external_id for attempt in attempts)
+
+
+@pytest.mark.parametrize("environment", ["development", "production"])
+def test_pending_ticket_is_atomic_reprintable_and_revoked_after_rejection(accepted_ticket, tmp_path, monkeypatch, environment):
+    from app.fiscal import api
+    monkeypatch.setenv("FISCAL_LOCAL_ROOT", str(tmp_path))
+    settings = worker.FiscalSettings(enabled=True, root=tmp_path)
+    with SessionLocal.begin() as db:
+        row, _, xml, pdf = accepted_ticket(db, environment)
+        row.local_status, row.provider_status = "pending", "PENDIENTE"
+        doc_id, provider_id, filename = row.id, row.provider_document_id, row.file_name
+    metadata = {"status": "PENDIENTE", "fileName": filename, "xml": "mock-xml"}
+    reads, notices = [], []
+    def get_pdf(identifier, fmt, name):
+        reads.append((identifier, fmt, name))
+        return pdf
+    provider = SimpleNamespace(get_pdf=get_pdf)
+    monkeypatch.setattr(worker, "notify_print_update", notices.append)
+    monkeypatch.setattr(worker, "_download_link", lambda url, settings: xml)
+    worker.save_pending_ticket(SessionLocal, doc_id, provider_id, metadata, provider, settings)
+    assert not notices  # XML with only DigestValue is a draft.
+    xml = xml.replace(b"</ds:Signature>", b"<ds:SignatureValue>c2lnbmF0dXJl</ds:SignatureValue></ds:Signature>")
+    worker.save_pending_ticket(SessionLocal, doc_id, provider_id, metadata, provider, settings)
+    worker.save_pending_ticket(SessionLocal, doc_id, provider_id, metadata, provider, settings)
+    assert notices == [doc_id] and reads == [(provider_id, "ticket80mm", filename)] * 2
+    with SessionLocal.begin() as db:
+        document = db.get(FiscalDocument, doc_id)
+        result = serialize_document(db, document)
+        assert result["pos_thermal_available"] and result["print_wait_supported"]
+        assert (result["local_status"], result["provider_status"]) == ("pending", "PENDIENTE")
+        assert [file["kind"] for file in result["artifacts"]] == ["xml"]
+        early = thermal_pdf_response(db, document, 80).body
+        assert early.startswith(b"%PDF-") and thermal_pdf_response(db, document, 80).body == early
+        proof = db.scalar(select(FiscalArtifact).where(FiscalArtifact.kind == "pdf"))
+        monkeypatch.setattr(api, "sales_document", lambda *args: document)
+        for state, provider_state in (("pending", "PENDIENTE"), ("exception", "EXCEPCION"), ("rejected", "RECHAZADO")):
+            document.local_status, document.provider_status = state, provider_state
+            with pytest.raises(CodedHTTPException):
+                api.artifact(doc_id, proof.id, None, db)
+            if state != "pending":
+                assert not serialize_document(db, document)["pos_thermal_available"]
+                with pytest.raises(CodedHTTPException):
+                    thermal_pdf_response(db, document, 80)
+        assert db.query(FiscalJob).count() == 1 and db.query(FiscalAttempt).count() == 0
+
+
+def test_late_pending_download_cannot_publish_after_rejection(accepted_ticket, tmp_path, monkeypatch):
+    with SessionLocal.begin() as db:
+        row, _, xml, pdf = accepted_ticket(db, "development")
+        row.local_status, row.provider_status = "pending", "PENDIENTE"
+        doc_id, provider_id, filename = row.id, row.provider_document_id, row.file_name
+    def download(url, settings):
+        with SessionLocal.begin() as db:
+            document = db.get(FiscalDocument, doc_id)
+            document.local_status, document.provider_status = "rejected", "RECHAZADO"
+        return xml.replace(b"</ds:Signature>", b"<ds:SignatureValue>c2ln</ds:SignatureValue></ds:Signature>")
+    monkeypatch.setattr(worker, "_download_link", download)
+    monkeypatch.setattr(worker, "notify_print_update", lambda _: pytest.fail("Late evidence became printable"))
+    worker.save_pending_ticket(SessionLocal, doc_id, provider_id, {"status": "PENDIENTE", "fileName": filename, "xml": "xml"},
+        SimpleNamespace(get_pdf=lambda *args: pdf), worker.FiscalSettings(enabled=True, root=tmp_path))
+    with SessionLocal() as db:
+        assert db.query(FiscalArtifact).count() == 0
+
+
+def test_pending_probe_runs_after_poll_commit_without_resubmitting(accepted_ticket, tmp_path, monkeypatch):
+    with SessionLocal.begin() as db:
+        row, _, xml, pdf = accepted_ticket(db, "development")
+        row.local_status, row.provider_status = "pending", "PENDIENTE"
+        doc_id, external_id, filename = row.id, row.provider_document_id, row.file_name
+        db.scalar(select(FiscalJob).where(FiscalJob.document_id == row.id)).kind = "poll"
+    queue, requests = [], []
+    def by_id(identifier):
+        requests.append(identifier)
+        return {"status": "PENDIENTE", "fileName": filename, "xml": "xml"}
+    def get_pdf(identifier, fmt, name):
+        requests.append(identifier)
+        return pdf
+    monkeypatch.setattr(worker, "_download_link", lambda *args: xml.replace(b"</ds:Signature>",
+        b"<ds:SignatureValue>c2ln</ds:SignatureValue></ds:Signature>"))
+    only_reads = SimpleNamespace(get_by_id=by_id, get_pdf=get_pdf)
+    settings = worker.FiscalSettings(enabled=True, development_network_allowed=True, root=tmp_path)
+    assert worker.run_once(SessionLocal, lambda _: only_reads, settings,
+                          on_pending_ticket=lambda identifier, fn: queue.append((identifier, fn)))
+    assert len(queue) == 1 and queue[0][0] == doc_id and requests == [external_id]
+    with SessionLocal() as db:
+        job = db.scalar(select(FiscalJob))
+        assert (job.kind, job.status) == ("poll", "queued") and db.query(FiscalArtifact).count() == 0
+    queue[0][1]()
+    with SessionLocal() as db:
+        row = db.get(FiscalDocument, doc_id)
+        assert serialize_document(db, row)["pos_thermal_available"]
+        assert row.local_status == "pending" and requests == [external_id] * 2
+        assert db.query(FiscalAttempt).one().kind == "poll"

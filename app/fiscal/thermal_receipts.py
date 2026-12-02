@@ -92,23 +92,31 @@ def pdf_response(content, name):
         "X-Content-Type-Options": "nosniff"})
 
 
+def ticket_pending(row):
+    return (row.local_status == "pending" and row.provider_status == "PENDIENTE"
+            and bool(row.provider_document_id))
+
+
 def thermal_pdf_response(db: Session, row, width: int):
     from .service import fail
     if width not in (58, 80):
         fail("THERMAL_WIDTH_INVALID", "Elige papel de 58 u 80 mm.", 422)
     presentation = reserved_presentation(db, row)
-    if (not presentation or row.local_status != "accepted" or row.provider_status != "ACEPTADO"
+    early = ticket_pending(row)
+    if (not presentation or not (early or row.local_status == "accepted" and row.provider_status == "ACEPTADO")
             or row.environment not in {"development", "production"}):
         fail("THERMAL_RECEIPT_UNAVAILABLE", "Este documento conserva su PDF original de APISUNAT.", 409)
     files = {(file.kind, file.format): file for file in db.scalars(
         select(FiscalArtifact).where(FiscalArtifact.document_id == row.id))}
     xml = files.get(("xml", ""))
-    pdf = files.get(("pdf", f"ticket{width}mm")) or files.get(("pdf", "ticket80mm")) or files.get(("pdf", "ticket58mm"))
+    pdf = files.get(("pdf", "ticket80mm")) if early else (files.get(("pdf", f"ticket{width}mm"))
+        or files.get(("pdf", "ticket80mm")) or files.get(("pdf", "ticket58mm")))
     if not xml or not pdf:
         fail("THERMAL_EVIDENCE_PENDING", "Faltan los archivos aceptados para verificar esta copia.", 409)
     settings = FiscalSettings.from_env()
     try:
-        data = signed_receipt(row, read_artifact(xml, settings), read_artifact(pdf, settings))
+        data = signed_receipt(row, read_artifact(xml, settings), read_artifact(pdf, settings),
+                              require_signature_value=early)
         content = render_receipt(data, presentation, width, environment=row.environment)
     except Exception as error:
         # Third-party PDF, XML and image readers have different decoding exceptions.
