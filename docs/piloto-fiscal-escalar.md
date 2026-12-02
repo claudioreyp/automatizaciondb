@@ -55,7 +55,11 @@ En el servicio `escalar-fiscal-piloto-api`, `python -m scripts.isolated_pilot mi
 
 La confirmación reserva la cobertura de la venta, el correlativo y el trabajo en PostgreSQL. El proceso web aloja un trabajador que reclama trabajos con bloqueo y vencimiento. Ante una respuesta perdida conserva el correlativo, consulta el resultado y deja la operación en revisión si no puede identificar el documento. Un reintento de pantalla debe usar la misma operación.
 
-La aceptación llega en una consulta posterior a APISUNAT. La descarga del XML, CDR y PDF puede tardar más. Los binarios de producción y sus hashes se guardan en PostgreSQL. Los tickets térmicos de documentos aceptados reproducen el vendedor registrado al emitir, el folio, la leyenda y la dirección de consulta. Si los archivos no concuerdan, revisar el PDF original. [Estados y archivos](https://docs.apisunat.com/api-rest/documents) · [Consulta pública](https://apisunat.com/buscar)
+Al confirmar una boleta o factura, el POS vuelve a Pedidos en cuanto el servidor guarda la reserva. Se puede atender la siguiente venta mientras el servidor consulta a APISUNAT con el identificador del comprobante. El aviso de caja permite abrir el ticket de 80 mm cuando está disponible. También puede recuperarse desde el pedido.
+
+Para imprimir durante el estado pendiente, el piloto coteja el XML firmado y el QR del ticket de APISUNAT con el comprobante reservado. La aceptación se actualiza por separado. Si los archivos llegan después de la aceptación, la impresión se habilita al estar disponibles. Un rechazo requiere revisión del encargado. Reabrir o descargar un ticket utiliza el comprobante existente.
+
+Los archivos de producción y sus hashes se guardan en PostgreSQL. [Estados y archivos de APISUNAT](https://docs.apisunat.com/api-rest/documents) · [Consulta pública](https://apisunat.com/buscar)
 
 ## Pausa, restauración y reversión
 
