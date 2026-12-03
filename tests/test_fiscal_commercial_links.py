@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from importlib import import_module
+import sqlite3
 from threading import Barrier
 
 from alembic.migration import MigrationContext
@@ -18,6 +19,7 @@ from app.api import restaurant_context
 from app.auth import get_current_user
 from app.database import SessionLocal, engine
 from app.errors import CodedHTTPException
+from app.fiscal import padron
 from app.fiscal.api import router
 from app.fiscal.config import FiscalSettings
 from app.fiscal.models import FiscalDocument, FiscalIssuer, FiscalSeries
@@ -91,6 +93,29 @@ def link(env="production", **changes):
 def save_profile(client, **changes):
     result = client.put(PREFIX + "/settings", json=profile(**changes))
     assert result.status_code == 200, result.text
+
+
+def test_owner_looks_up_first_issuer_from_deployed_directory(setup_pos, tmp_path, monkeypatch):
+    client, _, _, _, provider_calls = setup_pos
+    monkeypatch.delenv("FISCAL_PADRON_INDEX", raising=False)
+    monkeypatch.setattr(padron, "__file__", str(tmp_path / "app/fiscal/padron.py"))
+    index = tmp_path / ".sunat/ruc.sqlite3"
+    index.parent.mkdir()
+    with sqlite3.connect(index) as db:
+        db.executescript("""
+            CREATE TABLE source (publication TEXT);
+            INSERT INTO source VALUES ('2026-11-28');
+            CREATE TABLE taxpayer (ruc INTEGER, name TEXT);
+            INSERT INTO taxpayer VALUES (20100070970, 'Restaurante de prueba S.A.C.');
+        """)
+    assert not client.get(PREFIX + "/link").json()["profile_ready"]
+    response = client.post(PREFIX + "/identity-lookup", json={
+        "usage": "issuer", "document_type": "RUC", "document_number": "20100070970",
+    })
+    assert response.status_code == 200
+    assert response.json() == {"status": "found", "name": "Restaurante de prueba S.A.C.",
+                               "source": "sunat_padron", "source_date": "2026-11-28"}
+    assert provider_calls == []
 
 
 def test_separate_environments_and_read_only_development_sample(setup_pos):

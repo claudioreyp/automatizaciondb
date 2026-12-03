@@ -7,7 +7,9 @@ services:
     numInstances: 1
     region: oregon
     autoDeployTrigger: "off"
-    buildCommand: pip install -r requirements.txt
+    buildCommand: >-
+      pip install -r requirements.txt &&
+      if [ "$FISCAL_COMMERCIAL_ENABLED" = true ]; then python -m scripts.fiscal_padron; fi
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1 --no-access-log --log-config logging.json
     healthCheckPath: /api/v1/health
     envVars:

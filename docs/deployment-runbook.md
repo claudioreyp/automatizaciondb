@@ -36,7 +36,7 @@ Never use the unrelated GitHub connector identity or force-push these branches.
 4. Do NOT run Alembic in build, pre-deploy or start. If a future additive migration
    is needed, test a copy and apply it separately with an authorized migration
    identity. The API runtime user cannot perform DDL.
-5. Render build: `pip install -r requirements.txt`. Start:
+5. Render build: use the `buildCommand` in `render.yaml` so the commercial release includes the SUNAT directory. Start:
    `uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1 --no-access-log --log-config logging.json`.
    Health path: `/api/v1/health`. One process/instance preserves the current
    in-memory realtime hub. The formatter redacts credential query strings.
@@ -297,6 +297,8 @@ and coordinated activation. Do not attribute prior self-signed evidence to this
 official transition or claim that every device is already authorized.
 
 ## APISUNAT for restaurant branches
+
+The commercial Render build runs `python -m scripts.fiscal_padron` after installing dependencies. It downloads SUNAT's published RUC directory and ships its verified SQLite index at `.sunat/ruc.sqlite3` inside the release. Build and web use the same path. This makes issuer names available before a branch links its own APISUNAT credentials. A new build picks up the latest publication. When changing the Render service manually, keep its Build Command in sync with `render.yaml`.
 
 1. Apply the additive fiscal migrations through `fiscal_commercial_links` with the migration role. Keep the commercial API in `ENVIRONMENT=production` on PostgreSQL. Set `FISCAL_COMMERCIAL_ENABLED=true`, keep the local and pilot flags off, and store an independently generated Fernet key in the API secret `FISCAL_COMMERCIAL_LINK_KEY`. Preserve that key with the database backup. Each encrypted token is bound to its environment, restaurant, branch, RUC and personaId.
 2. Enable the issuer and its series in the intended APISUNAT environment. The owner signs in to the restaurant POS, selects the branch and opens **Configuración → SUNAT**. Save the RUC, legal name, fiscal address, ubigeo and verified regime. In **Vincular con APISUNAT**, select the environment, enter that company's personaId and personaToken, confirm its RUC against the provider portal, and verify the series. Use a dedicated series for each branch and issuing system, including the pilot. The provider's numbering check authenticates the credential and reads the last number. An empty history returns a suggested first number.

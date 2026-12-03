@@ -6,8 +6,13 @@ import sqlite3
 
 
 def index_path() -> Path:
+    override = os.environ.get("FISCAL_PADRON_INDEX")
+    if override:
+        return Path(override)
+    if os.environ.get("FISCAL_COMMERCIAL_ENABLED", "").lower() == "true":
+        return Path(__file__).resolve().parents[2] / ".sunat" / "ruc.sqlite3"
     default_root = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
-    return Path(os.environ.get("FISCAL_PADRON_INDEX", default_root / "EscalarAI" / "PadronSUNAT" / "ruc.sqlite3"))
+    return default_root / "EscalarAI" / "PadronSUNAT" / "ruc.sqlite3"
 
 
 def lookup_ruc(number: str) -> dict:

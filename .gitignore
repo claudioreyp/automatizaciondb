@@ -15,6 +15,7 @@ backups/
 
 # Archivos locales de bases de datos
 *.db
+.sunat/
 datos.db
 uploads/
 .pytest_cache/
