@@ -271,6 +271,9 @@ def _create(snapshot, *, file_name, issue_time):
             or _decimal(snapshot["subtotal"], money=True) - discount_sum + delivery_fee != total):
         _closed()
     legal_name = _required(issuer["legal_name"])
+    registration_address = {"cbc:AddressTypeCode": _text("0000")}
+    if issuer.get("address") or note:
+        registration_address["cac:AddressLine"] = {"cbc:Line": _text(_required(issuer["address"]))}
     body = {"cbc:UBLVersionID": _text("2.1"), "cbc:CustomizationID": _text("2.0"),
         "cbc:ID": _text(f"{match[3]}-{match[4]}"), "cbc:IssueDate": _text(issued_at.isoformat()),
         "cbc:IssueTime": _text(lima_time.strftime("%H:%M:%S")),
@@ -279,8 +282,7 @@ def _create(snapshot, *, file_name, issue_time):
         "cac:AccountingSupplierParty": {"cac:Party": {
             "cac:PartyIdentification": {"cbc:ID": {"_attributes": {"schemeID": "6"}, "_text": issuer["ruc"]}},
             **({} if nrus else {"cac:PartyName": {"cbc:Name": _text(legal_name)}}),
-            "cac:PartyLegalEntity": {"cbc:RegistrationName": _text(legal_name), "cac:RegistrationAddress": {
-                "cbc:AddressTypeCode": _text("0000"), "cac:AddressLine": {"cbc:Line": _text(_required(issuer["address"]))}}}}},
+            "cac:PartyLegalEntity": {"cbc:RegistrationName": _text(legal_name), "cac:RegistrationAddress": registration_address}}},
         "cac:AccountingCustomerParty": _customer(snapshot, source_type),
         "cac:TaxTotal": _tax(base_sum, tax_sum),
     }

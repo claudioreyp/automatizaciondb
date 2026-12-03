@@ -213,6 +213,19 @@ def test_production_footer_and_readable_qr_match_signed_document(tmp_path, width
             assert [(code.text, code.ec_level) for code in codes] == [(source["qr"], "Q")]
 
 
+def test_signed_thermal_receipt_without_issuer_street():
+    with ZipFile(BytesIO(archived_xml())) as archive:
+        root = ElementTree.fromstring(archive.read("factura.xml"))
+    address = root.find("{*}AccountingSupplierParty/{*}Party/{*}PartyLegalEntity/{*}RegistrationAddress")
+    address.remove(address.find("{*}AddressLine"))
+    ElementTree.SubElement(address, "AddressTypeCode").text = "0000"
+    source = signed_receipt(mock_row(), ElementTree.tostring(root), embedded_pdf(SAMPLE_CODE))
+    assert source["address"] == "" and source["qr"] == SUNAT_CODE
+    content = render_receipt(source, {"seller": "Caja", "payment_methods": ["Efectivo"]}, 80, environment="production")
+    ticket = PdfReader(BytesIO(content)).pages[0].extract_text()
+    assert "F001-00000004" in ticket and "Av. Perú" not in ticket
+
+
 def test_issuance_freezes_scoped_seller_and_brand_once(tenant, configured, actor, sale):
     with SessionLocal.begin() as db:
         staff = StaffMember(business_id=actor.business_id, first_name="Jorge", last_name="Pérez")

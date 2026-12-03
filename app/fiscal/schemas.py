@@ -34,12 +34,12 @@ class SettingsInput(StrictModel):
     environment: Literal["mock", "development", "production"] = "mock"
     ruc: str = Field(pattern=r"^\d{11}$")
     legal_name: str = Field(min_length=1, max_length=180)
-    address: str = Field(min_length=1, max_length=300)
-    ubigeo: str = Field(pattern=r"^\d{6}$")
+    address: str = Field(default="", max_length=300)
+    ubigeo: str = Field(default="", pattern=r"^(?:[0-9]{6})?$")
     currency: Literal["PEN"] = "PEN"
     tax_regime: Literal["NRUS", "RER", "RMT", "GENERAL"]
     verification_confirmed: bool
-    verification_note: str = Field(min_length=5, max_length=2000)
+    verification_note: str = Field(default="", max_length=2000)
     default_affectation: Literal["10", "20", "30"] = "10"
     default_tax_rate: Decimal = Field(default=Decimal("18"), ge=0, le=100, decimal_places=2)
     reduced_rate_verified: bool = False

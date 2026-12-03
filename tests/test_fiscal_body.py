@@ -77,6 +77,16 @@ def test_documents_match_official_generator_contract(kind):
     assert json.loads(json.dumps(body)) == body
 
 
+@pytest.mark.parametrize("kind", ["01", "03"])
+def test_receipt_without_issuer_street_keeps_establishment_code(kind):
+    data = snapshot(kind)
+    data["environment"] = "production"
+    data["issuer"].update(environment="production", tax_regime="RMT", address="", ubigeo="")
+    body = create_provider_body(data, **reserved(data))
+    supplier = body["cac:AccountingSupplierParty"]["cac:Party"]["cac:PartyLegalEntity"]
+    assert supplier["cac:RegistrationAddress"] == {"cbc:AddressTypeCode": {"_text": "0000"}}
+
+
 def test_discounted_multiquantities_reconcile_without_double_subtraction():
     data = snapshot()
     data.update(subtotal="33.00", discount="3.00")

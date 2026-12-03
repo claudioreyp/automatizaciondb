@@ -124,6 +124,10 @@ def save_settings(db: Session, user: AuthContext, data: SettingsInput) -> dict:
         fail("SERIES_CONFIGURATION_REQUIRED", "Indica una serie para el perfil fiscal.", 422)
     if not data.verification_confirmed:
         fail("TAX_PROFILE_CONFIRMATION_REQUIRED", "Confirma los datos y el régimen con evidencia verificable", 422)
+    if not settings.commercial and len(data.verification_note) < 5:
+        fail("TAX_PROFILE_NOTE_REQUIRED", "Indica la fuente de verificación (mínimo 5 caracteres).", 422)
+    if not settings.commercial and (not data.address or not data.ubigeo):
+        fail("TAX_PROFILE_ADDRESS_REQUIRED", "Completa el domicilio fiscal y el ubigeo.", 422)
     if data.tax_regime != "NRUS":
         verify_tax_rate(data.default_affectation, data.default_tax_rate, data.reduced_rate_verified)
         for profile in data.tax_profiles.values():
@@ -161,6 +165,9 @@ def save_settings(db: Session, user: AuthContext, data: SettingsInput) -> dict:
         issuer = FiscalIssuer(business_id=user.business_id, branch_id=user.branch_id, version=1)
         db.add(issuer)
     values = data.model_dump(mode="json", exclude={"series", "expected_version", "verification_confirmed"})
+    if data.expected_version:
+        for omitted in {"verification_note", "address", "ubigeo"} - data.model_fields_set:
+            values.pop(omitted)
     values["default_tax_rate"] = data.default_tax_rate
     if data.tax_regime == "NRUS":
         # These columns describe itemised IGV regimes only. Keep existing profiles

@@ -44,6 +44,12 @@ def configured(actor):
         service.save_settings(db, actor, settings_body())
 
 
+def test_noncommercial_settings_still_require_verification_note(actor):
+    with SessionLocal.begin() as db, pytest.raises(CodedHTTPException) as exc:
+        service.save_settings(db, actor, settings_body(verification_note="F"))
+    assert exc.value.code == "TAX_PROFILE_NOTE_REQUIRED"
+
+
 def add_sale(db, tenant, *, total="23.00", discount="2.00", delivery="5.00", paid=None, number="SYN-1"):
     order = Order(business_id=tenant["business_id"], branch_id=tenant["branch_id"], number=number,
                   folio=int(number.rsplit("-", 1)[-1]), status="ready", payment_status="paid", channel="delivery",

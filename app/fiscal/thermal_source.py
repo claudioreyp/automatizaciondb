@@ -160,7 +160,7 @@ def signed_receipt(row, xml, pdf, *, require_signature_value=False):
                      or discount < 0):
         raise ValueError("Descuento comercial sin conciliar")
     return {"id": doc_id, "type": row.document_type, "issuer_name": required(supplier, "{*}PartyLegalEntity/{*}RegistrationName"),
-            "ruc": ruc, "address": required(supplier, "{*}PartyLegalEntity/{*}RegistrationAddress/{*}AddressLine/{*}Line"),
+            "ruc": ruc, "address": (supplier.findtext("{*}PartyLegalEntity/{*}RegistrationAddress/{*}AddressLine/{*}Line") or "").strip(),
             "customer_name": required(customer, "{*}PartyLegalEntity/{*}RegistrationName") if identity_scheme != "-" else "",
             "customer_doc": f"{'RUC' if identity_scheme == '6' else 'DNI'} {ident.text}" if identity_scheme != "-" else "",
             "items": items, "tax_summary": summary, "nrus": nrus, "discount_included": discount,

@@ -95,6 +95,44 @@ def save_profile(client, **changes):
     assert result.status_code == 200, result.text
 
 
+def test_optional_verification_note_on_commercial_profile(setup_pos):
+    client, _, _, _, provider_calls = setup_pos
+    body = profile()
+    del body["verification_note"]
+    endpoint = PREFIX + "/settings"
+    unconfirmed = client.put(endpoint, json={**body, "verification_confirmed": False})
+    assert unconfirmed.status_code == 422 and unconfirmed.json()["code"] == "TAX_PROFILE_CONFIRMATION_REQUIRED"
+    created = client.put(endpoint, json=body)
+    assert created.status_code == 200 and created.json()["issuer"]["verification_note"] == ""
+    # Older clients still submit the note. A later client may omit it on edit.
+    save_profile(client, expected_version=1, verification_note="Ficha RUC")
+    edited = client.put(endpoint, json={**body, "expected_version": 2})
+    assert edited.status_code == 200 and edited.json()["issuer"]["verification_note"] == "Ficha RUC"
+    cleared = client.put(endpoint, json={**body, "expected_version": 3, "verification_note": ""})
+    assert cleared.status_code == 200 and cleared.json()["issuer"]["verification_note"] == ""
+    assert client.get(PREFIX + "/link").json()["profile_ready"]
+    assert not provider_calls
+
+
+def test_commercial_address_and_ubigeo_are_optional_and_preserved_on_edit(setup_pos):
+    client, _, _, _, _ = setup_pos
+    body = profile()
+    original_address, original_ubigeo = body.pop("address"), body.pop("ubigeo")
+    endpoint = PREFIX + "/settings"
+    invalid = client.put(endpoint, json={**body, "ubigeo": "20010X"})
+    assert invalid.status_code == 422
+    created = client.put(endpoint, json=body)
+    assert created.status_code == 200, created.text
+    assert (created.json()["issuer"]["address"], created.json()["issuer"]["ubigeo"]) == ("", "")
+    assert client.put(PREFIX + "/link", json=link()).status_code == 200
+    version = client.get(endpoint).json()["issuer"]["version"]
+    save_profile(client, expected_version=version)
+    edited = client.put(endpoint, json={**body, "expected_version": version + 1})
+    assert edited.status_code == 200, edited.text
+    issuer = edited.json()["issuer"]
+    assert (issuer["address"], issuer["ubigeo"]) == (original_address, original_ubigeo)
+
+
 def test_owner_looks_up_first_issuer_from_deployed_directory(setup_pos, tmp_path, monkeypatch):
     client, _, _, _, provider_calls = setup_pos
     monkeypatch.delenv("FISCAL_PADRON_INDEX", raising=False)
