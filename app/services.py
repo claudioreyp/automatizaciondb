@@ -683,18 +683,20 @@ def create_order(
                 "Payment method is disabled for this service",
                 "PAYMENT_METHOD_DISABLED",
             )
-        primary_schedule = db.scalar(
-            select(ServiceSchedule).where(
-                ServiceSchedule.branch_id == branch.id,
-                ServiceSchedule.kind == "primary",
-                ServiceSchedule.active.is_(True),
-                ServiceSchedule.archived_at.is_(None),
+        manual_pos_order = payload.source == "pos" and payload.channel in {
+            "counter", "dine_in", "takeaway", "delivery",
+        }
+        if not manual_pos_order:
+            primary_schedule = db.scalar(
+                select(ServiceSchedule).where(
+                    ServiceSchedule.branch_id == branch.id,
+                    ServiceSchedule.kind == "primary",
+                    ServiceSchedule.active.is_(True),
+                    ServiceSchedule.archived_at.is_(None),
+                )
             )
-        )
-        # Staff can enter a manual delivery outside the online ordering hours.
-        manual_pos_delivery = payload.source == "pos" and payload.channel == "delivery"
-        if primary_schedule and not manual_pos_delivery and not schedule_is_open(db, primary_schedule):
-            raise CodedHTTPException(409, "Branch is closed at this time", "BRANCH_CLOSED")
+            if primary_schedule and not schedule_is_open(db, primary_schedule):
+                raise CodedHTTPException(409, "Branch is closed at this time", "BRANCH_CLOSED")
 
     if payload.channel == "dine_in" and not payload.table_id:
         raise CodedHTTPException(422, "Dine-in orders require a table", "TABLE_REQUIRED_FOR_DINE_IN")
