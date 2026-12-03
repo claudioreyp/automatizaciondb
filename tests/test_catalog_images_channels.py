@@ -1,8 +1,10 @@
 from io import BytesIO
+from threading import get_ident
 
 from PIL import Image
+from sqlalchemy import event
 
-from app.database import SessionLocal
+from app.database import SessionLocal, get_db
 from app.models import Category, Product
 
 
@@ -76,6 +78,28 @@ def test_product_channels_and_private_image_lifecycle(client, tenant, auth_heade
     )
     assert removed.status_code == 204, removed.text
     assert client.get(uploaded.json()["image_url"]).status_code == 404
+
+
+def test_public_image_releases_connection_before_downloading(client, tenant, monkeypatch):
+    product_id = tenant["product_id"]
+    with SessionLocal.begin() as setup:
+        setup.get(Product, product_id).image_storage_path = "product-images/test.png"
+
+    with SessionLocal() as db:
+        database_threads = []
+        event.listen(db, "after_begin", lambda *_: database_threads.append(get_ident()))
+        monkeypatch.setitem(client.app.dependency_overrides, get_db, lambda: db)
+
+        async def read_image(path):
+            assert path == "product-images/test.png"
+            assert not db.in_transaction()
+            assert database_threads and get_ident() not in database_threads
+            return image_bytes(), "image/png"
+
+        monkeypatch.setattr("app.api.load_private_file", read_image)
+        response = client.get(f"/api/v1/public/catalog/products/{product_id}/image")
+        assert response.status_code == 200
+        assert response.content == image_bytes()
 
 
 def test_product_image_rejects_fake_and_cross_tenant_uploads(client, tenant, auth_headers):

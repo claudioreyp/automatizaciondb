@@ -7335,41 +7335,34 @@ def public_menu(
     }
 
 
-@api.get("/public/catalog/products/{product_id}/image", tags=["public"])
-async def get_public_product_image(
-    product_id: int,
-    db: Session = Depends(get_db),
-):
-    product = db.get(Product, product_id)
-    branch = db.get(Branch, product.branch_id) if product else None
-    business = db.get(Business, product.business_id) if product else None
-    category_is_visible = bool(
-        product
-        and (
-            product.category_id is None
-            or db.scalar(
-                select(Category.id).where(
-                    Category.id == product.category_id,
-                    Category.branch_id == product.branch_id,
+def public_product_image_path(product_id: int, db: Session = Depends(get_db)) -> str:
+    # Finish the catalog read in a worker and return the connection before fetching the file.
+    with db:
+        image = db.execute(
+            select(Product.image_storage_path, Product.service_channels)
+            .join(Branch, Branch.id == Product.branch_id)
+            .join(Business, Business.id == Product.business_id)
+            .where(
+                Product.id == product_id,
+                Product.available.is_(True),
+                Branch.active.is_(True),
+                Business.status == "active",
+                or_(Product.category_id.is_(None), select(Category.id).where(
+                    Category.id == Product.category_id,
+                    Category.branch_id == Product.branch_id,
                     Category.active.is_(True),
-                )
+                ).exists()),
             )
-        )
-    )
-    if (
-        not product
-        or not branch
-        or not business
-        or not category_is_visible
-        or not branch.active
-        or business.status != "active"
-        or not product.available
-        or not any(channel.startswith("digital_") for channel in product.service_channels)
-        or not product.image_storage_path
-    ):
+        ).one_or_none()
+    if not image or not image.image_storage_path or not any(channel.startswith("digital_") for channel in image.service_channels):
         raise HTTPException(status_code=404, detail="Product image not found")
+    return image.image_storage_path
+
+
+@api.get("/public/catalog/products/{product_id}/image", tags=["public"])
+async def get_public_product_image(storage_path: str = Depends(public_product_image_path)):
     try:
-        data, content_type = await load_private_file(product.image_storage_path)
+        data, content_type = await load_private_file(storage_path)
     except (FileNotFoundError, httpx.HTTPError) as exc:
         raise HTTPException(status_code=404, detail="Product image not found") from exc
     return Response(

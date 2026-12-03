@@ -163,10 +163,14 @@ def websocket_user(websocket: WebSocket, branch: Branch) -> AuthContext:
     return user
 
 
+def active_socket_branch(branch_id: int) -> Branch | None:
+    with SessionLocal() as db:
+        return db.scalar(select(Branch).where(Branch.id == branch_id, Branch.active.is_(True)))
+
+
 @app.websocket("/api/v1/ws/branches/{branch_id}")
 async def branch_websocket(websocket: WebSocket, branch_id: int):
-    with SessionLocal() as db:
-        branch = db.scalar(select(Branch).where(Branch.id == branch_id, Branch.active.is_(True)))
+    branch = await asyncio.to_thread(active_socket_branch, branch_id)
     if not branch:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Branch not found")
         return

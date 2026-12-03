@@ -167,3 +167,19 @@ def test_open_jwt_socket_is_closed_when_membership_is_revoked(client, tenant, mo
         with pytest.raises(WebSocketDisconnect) as closed:
             socket.receive_json()
         assert closed.value.code == 1008
+
+
+def test_websocket_branch_lookup_runs_outside_event_loop(client, tenant, monkeypatch):
+    import asyncio
+    import app.main as main
+
+    factory = main.SessionLocal
+    def checked_factory():
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return factory()
+
+    monkeypatch.setattr(main, "SessionLocal", checked_factory)
+    path = f"/api/v1/ws/branches/{tenant['branch_id']}?dev_auth=test-token"
+    with client.websocket_connect(path) as socket:
+        assert socket.receive_json()["event"] == "connected"
