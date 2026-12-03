@@ -126,13 +126,14 @@ def presentation(branch: Branch, template: dict, kind: str) -> dict:
 
 
 def branding_enabled(business_id: int, branch_id: int) -> bool:
-    if not any(os.getenv(flag, "").lower() == "true" for flag in ("FISCAL_LOCAL_ENABLED", "FISCAL_PILOT_ENABLED")):
+    modes = ("FISCAL_LOCAL_ENABLED", "FISCAL_PILOT_ENABLED", "FISCAL_COMMERCIAL_ENABLED")
+    if not any(os.getenv(flag, "").lower() == "true" for flag in modes):
         return False
     try:
         settings = FiscalSettings.from_env()
     except ValueError:
         return False
-    return settings.enabled and (not settings.production_scope or settings.allows_scope(business_id, branch_id))
+    return settings.enabled and (not settings.hosted or settings.allows_scope(business_id, branch_id))
 
 
 def freeze_customer_template(branch: Branch, template: dict) -> dict:

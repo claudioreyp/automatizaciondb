@@ -26,6 +26,16 @@ def local_branding(monkeypatch):
     monkeypatch.setenv("FISCAL_LOCAL_ENABLED", "true")
 
 
+@pytest.fixture
+def commercial_branding(local_branding, monkeypatch):
+    # FiscalSettings validates this URL. SessionLocal remains bound to the isolated test database.
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://synthetic@127.0.0.1:1/offline")
+    monkeypatch.setenv("FISCAL_LOCAL_ENABLED", "false")
+    monkeypatch.setenv("FISCAL_PILOT_ENABLED", "false")
+    monkeypatch.setenv("FISCAL_COMMERCIAL_ENABLED", "true")
+
+
 def image_bytes(size=(40, 24)):
     buffer = io.BytesIO()
     Image.new("RGBA", size, (0, 0, 0, 120)).save(buffer, format="PNG")
@@ -62,14 +72,27 @@ def test_branch_logo_and_footer_are_branch_owned_and_frozen(tenant, monkeypatch,
             receipt_presentation(db, tenant["other_business_id"], branch.id, "01")
 
 
-def test_custom_logo_settings_legacy_save_and_frozen_jobs(client, auth_headers, tenant):
+def test_commercial_custom_logo_and_footers_are_saved_and_frozen(commercial_branding, client, auth_headers, tenant):
     enable(tenant)
     config = client.get(profile_url(tenant), headers=auth_headers).json()["printer_config"]
     raw_logo = PNG_PREFIX + base64.b64encode(image_bytes()).decode("ascii")
-    brand = {"logo_source": "custom", "custom_logo": raw_logo, "footer": "Al pie"}
+    brand = {"logo_source": "custom", "custom_logo": raw_logo, "footer": "Al pie",
+             "factura_footer": "Gracias por su visita"}
     template = {"branding": brand}
     profile = save_profile(client, tenant, auth_headers, printer_config=config, customer_ticket_template=template)
     assert profile.status_code == 200, profile.text
+    assert client.get(profile_url(tenant), headers=auth_headers).json() == profile.json()
+    with SessionLocal() as db:
+        boleta = receipt_presentation(db, tenant["business_id"], tenant["branch_id"], "03")
+        factura = receipt_presentation(db, tenant["business_id"], tenant["branch_id"], "01")
+        assert boleta["footer"] == brand["footer"] and factura["footer"] == brand["factura_footer"]
+        assert boleta["logo_data_url"] == factura["logo_data_url"] == normalized_logo(raw_logo)
+        assert not receipt_presentation(db, tenant["other_business_id"], tenant["other_branch_id"], "01")["logo_data_url"]
+    body = {"advanced_printing": True, "expected_version": profile.json()["version"], "customer_ticket_template": template}
+    cashier = {**auth_headers, "X-Dev-Role": "cashier", "Idempotency-Key": "cashier-brand"}
+    assert client.patch(profile_url(tenant), headers=cashier, json=body).status_code == 403
+    other_branch = profile_url({"branch_id": tenant["other_branch_id"]})
+    assert client.patch(other_branch, headers={**auth_headers, "Idempotency-Key": "foreign-brand"}, json=body).status_code == 403
     old_client = save_profile(client, tenant, auth_headers, printer_config=config, customer_ticket_template={"header_enabled": False})
     assert old_client.json()["customer_ticket_template"]["branding"] == brand
     order = create_order(client, tenant, auth_headers)
@@ -83,6 +106,17 @@ def test_custom_logo_settings_legacy_save_and_frozen_jobs(client, auth_headers, 
     frozen = deepcopy(documents)
     save_profile(client, tenant, auth_headers, printer_config=config, customer_ticket_template={"branding": {"logo_source": "none", "footer": ""}})
     assert frozen == jobs(client, order, auth_headers)["items"]
+
+
+def test_pilot_branding_stays_scoped(commercial_branding, client, auth_headers, tenant, monkeypatch):
+    monkeypatch.setenv("FISCAL_COMMERCIAL_ENABLED", "false")
+    monkeypatch.setenv("FISCAL_PILOT_ENABLED", "true")
+    monkeypatch.setenv("FISCAL_PILOT_BUSINESS_ID", str(tenant["other_business_id"]))
+    monkeypatch.setenv("FISCAL_PILOT_BRANCH_ID", str(tenant["other_branch_id"]))
+    before = client.get(profile_url(tenant), headers=auth_headers).json()
+    response = save_profile(client, tenant, auth_headers, customer_ticket_template={"branding": {"footer": "Solo piloto"}})
+    assert response.status_code == 403
+    assert client.get(profile_url(tenant), headers=auth_headers).json() == before
 
 
 def test_blank_specific_footer_and_compact_own_raster():
