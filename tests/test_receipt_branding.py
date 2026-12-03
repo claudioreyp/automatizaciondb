@@ -100,6 +100,33 @@ def test_blank_specific_footer_and_compact_own_raster():
             validate_branding(invalid)
 
 
+@pytest.mark.parametrize("commercial", [False, True], ids=["fiscal-disabled", "commercial"])
+def test_note_preview_is_available_without_pilot_or_printer(client, auth_headers, tenant, monkeypatch, commercial):
+    monkeypatch.setenv("FISCAL_LOCAL_ENABLED", "false")
+    monkeypatch.setenv("FISCAL_PILOT_ENABLED", "false")
+    monkeypatch.setenv("FISCAL_COMMERCIAL_ENABLED", str(commercial).lower())
+    order = create_order(client, tenant, auth_headers, dine_in=True)
+    path = f"/api/v1/orders/{order['id']}/printing/customer-template"
+    cashier = {**auth_headers, "X-Dev-Role": "cashier"}
+    with SessionLocal.begin() as db:
+        sibling = Branch(business_id=tenant["business_id"], slug="second", name="Second")
+        db.add(sibling)
+        db.flush()
+        sibling_id = sibling.id
+
+    assert client.get(profile_url(tenant), headers=cashier).status_code == 403
+    response = client.get(path, headers=cashier)
+    assert response.status_code == 200, response.text
+    assert response.json()["paper_width_mm"] == 80
+    assert response.json()["template"]["font_size"] == "normal"
+    assert client.get(path, headers={**cashier, "X-Branch-Id": str(sibling_id)}).status_code == 404
+    other = {**cashier, "X-Business-Id": str(tenant["other_business_id"]),
+             "X-Branch-Id": str(tenant["other_branch_id"])}
+    assert client.get(path, headers=other).status_code == 404
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(PrintJob)) == 0
+
+
 def test_cashier_can_read_note_without_management_access_or_queue_writes(client, auth_headers, tenant):
     enable(tenant, paper_width_mm=58)
     profile = client.get(profile_url(tenant), headers=auth_headers).json()

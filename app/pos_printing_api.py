@@ -12,7 +12,7 @@ from .auth import AuthContext, get_current_user, order_access_filters
 from .database import get_db
 from .models import AuditEvent, Branch, BranchSettings, IdempotencyRecord, KitchenTicket, Order, PrintJob, utcnow
 from .printing_settings import printing_json
-from .receipt_branding import freeze_customer_template, branding_enabled
+from .receipt_branding import freeze_customer_template
 from .pos_printing import (
     OPERATIONAL_ROLES, TRANSPORT, PosPrintClaim, PosPrintClaimResponse, PosPrintComplete, PosPrintCreate,
     PosPrintJob, PosPrintingResponse, PosQzResponse, digest, invalidate_stale_job, is_local_job,
@@ -165,8 +165,6 @@ def get_order_customer_template(order_id: int, user: AuthContext = Depends(get_c
                                 db: Session = Depends(get_db)):
     """Read the note's presentation without materializing, invalidating or claiming a job."""
     order = _order(db, user, order_id, read_only=True)
-    if not branding_enabled(order.business_id, order.branch_id):
-        raise HTTPException(404, "Plantilla no disponible.")
     payload = db.scalar(select(PrintJob.payload).where(
         PrintJob.business_id == order.business_id, PrintJob.branch_id == order.branch_id,
         PrintJob.order_id == order.id, PrintJob.job_type == "customer_receipt",
