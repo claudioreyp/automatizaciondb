@@ -1,5 +1,6 @@
 """Read the accepted provider XML and compare its identity with the QR of its archived PDF."""
 import base64
+import re
 from collections import defaultdict
 from datetime import date, time
 from decimal import Decimal, ROUND_HALF_UP
@@ -32,7 +33,7 @@ def xml_root(content):
     return fromstring(content, forbid_dtd=True)
 
 
-def verified_qr(pdf, fields, hour):
+def verified_provider_pdf(pdf, fields, hour):
     """Verify the provider's PDF and print IssueDate as required by SEE §6.4.3."""
     canonical = "|".join(fields)
     matches = {canonical}
@@ -51,8 +52,35 @@ def verified_qr(pdf, fields, hour):
                 continue
             for code in zxingcpp.read_barcodes(image.convert("L"), formats=zxingcpp.BarcodeFormat.QRCode):
                 if code.valid and code.text in matches:
-                    return canonical
+                    return canonical, reader.pages[0]
     raise ValueError("QR sin coincidencia entre el PDF y el XML")
+
+
+def provider_header_address(page, ruc, doc_type, doc_id):
+    """Read only the issuer block of a recognized APISUNAT thermal ticket."""
+    try:
+        lines = [" ".join(line.split()) for line in page.extract_text().splitlines() if line.strip()]
+    except Exception:
+        # Optional PDF text layer. The QR has already been verified independently.
+        return ""
+    heading = {"01": "FACTURA ELECTRÓNICA", "03": "BOLETA DE VENTA ELECTRÓNICA"}.get(doc_type)
+    for index, line in enumerate(lines[:20]):
+        if not re.fullmatch(r"={5,}", line):
+            continue
+        if lines[index + 1:index + 3] != [heading, doc_id]:
+            return ""
+        header = lines[:index]
+        marker = f"RUC {ruc}"
+        if header.count(marker) != 1:
+            return ""
+        address = " ".join(header[header.index(marker) + 1:])
+        # Unknown headers may also carry phones, emails, or customer details.
+        # Omit them instead of presenting their text as an issuer street.
+        contact = r"[:@]|https?\b|www\.|\b(?:RUC|DNI|CLIENTE|TEL|TEL[EÉ]FONO|CEL|CELULAR|CORREO)\b"
+        if len(address) > 300 or re.search(contact, address, re.IGNORECASE):
+            return ""
+        return address if any(char.isalpha() for char in address) else ""
+    return ""
 
 
 def line_tax_group(line, nrus):
@@ -132,9 +160,16 @@ def signed_receipt(row, xml, pdf, *, require_signature_value=False):
     digest = digests[0].text.strip()
     if len(digest) > 128 or not base64.b64decode(digest, validate=True):
         raise ValueError("Valor resumen no válido")
-    qr = verified_qr(pdf, [ruc, row.document_type, row.series, f"{row.number:08d}", tax, total,
-                           day, identity_scheme, ident.text, digest], hour)
-    nrus = row.snapshot["issuer"]["tax_regime"] == "NRUS"
+    qr, header_page = verified_provider_pdf(pdf, [ruc, row.document_type, row.series, f"{row.number:08d}",
+                                                  tax, total, day, identity_scheme, ident.text, digest], hour)
+    issuer = row.snapshot["issuer"]
+    nrus = issuer["tax_regime"] == "NRUS"
+    address = (supplier.findtext("{*}PartyLegalEntity/{*}RegistrationAddress/{*}AddressLine/{*}Line") or "").strip()
+    if not address:
+        address = provider_header_address(header_page, ruc, row.document_type, doc_id)
+    if not address and issuer.get("ruc") == ruc:
+        # This profile belongs to the issuing branch and was frozen with the sale.
+        address = (issuer.get("address") or "").strip()
     items = []
     bases, taxes = defaultdict(Decimal), defaultdict(Decimal)
     for item in root.findall("{*}InvoiceLine"):
@@ -160,7 +195,7 @@ def signed_receipt(row, xml, pdf, *, require_signature_value=False):
                      or discount < 0):
         raise ValueError("Descuento comercial sin conciliar")
     return {"id": doc_id, "type": row.document_type, "issuer_name": required(supplier, "{*}PartyLegalEntity/{*}RegistrationName"),
-            "ruc": ruc, "address": (supplier.findtext("{*}PartyLegalEntity/{*}RegistrationAddress/{*}AddressLine/{*}Line") or "").strip(),
+            "ruc": ruc, "address": address,
             "customer_name": required(customer, "{*}PartyLegalEntity/{*}RegistrationName") if identity_scheme != "-" else "",
             "customer_doc": f"{'RUC' if identity_scheme == '6' else 'DNI'} {ident.text}" if identity_scheme != "-" else "",
             "items": items, "tax_summary": summary, "nrus": nrus, "discount_included": discount,

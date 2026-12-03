@@ -140,7 +140,7 @@ def render_receipt(data, presentation, width, *, environment):
         label = "MUESTRA" if environment == "sample" else "DESARROLLO"
         roll.text(f"{label} · SIN VALOR TRIBUTARIO", center=True, size=7)
     roll.rule()
-    roll.text(data["datetime"])
+    roll.text(f"Emisión: {data['datetime']}")
     roll.text(f"Vendedor: {presentation['seller']}")
     roll.text(f"Cliente: {data['customer_name']}" if data["customer_name"] else "Cliente: consumidor final")
     if data["customer_doc"]:
@@ -196,7 +196,7 @@ def render_receipt(data, presentation, width, *, environment):
     if environment == "sample":
         roll.text("QR de muestra", center=True, size=7)
     else:
-        roll.text("Representación impresa del comprobante electrónico.", center=True, size=7)
+        roll.text(f"Representación impresa de la {title.lower()}.", center=True, size=7)
     if environment == "production":
         roll.text("Consulta y descarga tu comprobante en", center=True, size=7)
         roll.text("apisunat.com/buscar", bold=True, center=True, size=8)

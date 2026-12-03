@@ -185,8 +185,9 @@ def test_pdf_size_seller_footer_logo_tax_and_printed_qr(tmp_path, width, doc_typ
 @pytest.mark.parametrize("doc_type", ["01", "03"])
 def test_production_footer_and_readable_qr_match_signed_document(tmp_path, width, doc_type):
     row = mock_row()
+    street = "Av. Perú 123, interior 7, urbanización San José, Piura"
     with ZipFile(BytesIO(archived_xml())) as archive:
-        xml = archive.read("factura.xml")
+        xml = archive.read("factura.xml").replace("Av. Perú 123".encode(), street.encode())
     provider_code = SAMPLE_CODE
     if doc_type == "03":
         row.document_type, row.series = "03", "B001"
@@ -200,8 +201,11 @@ def test_production_footer_and_readable_qr_match_signed_document(tmp_path, width
     assert float(page.mediabox.width) * 25.4 / 72 == pytest.approx(width, abs=.001)
     assert "SIN VALOR" not in printable and "DESARROLLO" not in printable
     assert printable.count(source["id"]) == 2
+    assert f"RUC {row.ruc} {street}" in printable
+    assert "Emisión: 28/11/2026 13:30:48" in printable
+    document_name = "factura electrónica" if doc_type == "01" else "boleta de venta electrónica"
     assert printable.endswith(
-        f"¡Gracias por tu visita! {source['id']} Representación impresa del comprobante electrónico. "
+        f"¡Gracias por tu visita! {source['id']} Representación impresa de la {document_name}. "
         "Consulta y descarga tu comprobante en apisunat.com/buscar"
     )
     if which("pdftoppm"):
