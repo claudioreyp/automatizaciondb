@@ -703,7 +703,7 @@ def test_alembic_has_a_single_head():
     config = Config(str(repository_root / "alembic.ini"))
     config.set_main_option("script_location", str(repository_root / "migrations"))
     heads = ScriptDirectory.from_config(config).get_heads()
-    assert heads == ["branch_preferences"]
+    assert heads == ["pos_product_archive"]
 
 
 def test_table_cannot_reference_an_area_from_another_branch(client, tenant, auth_headers):
