@@ -1,4 +1,6 @@
-fastapi>=0.115,<1
+fastapi==0.165.1
+# FastAPI uses the get_logger signature from OpenTelemetry 1.45.
+opentelemetry-api==1.45.3
 uvicorn[standard]>=0.30,<1
 sqlalchemy>=2.0,<3
 alembic>=1.13,<2
