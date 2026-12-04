@@ -90,6 +90,11 @@ class Catalog:
             if model in (Promotion, ServiceSchedule):
                 conditions.append(model.archived_at.is_(None))
             self.rows[model] = read(model, *conditions)
+        products = self.rows[Product]
+        archived_products = [p for p in products if p.archived_at is not None]
+        self.archived_product_skus = {normalized(p.sku) for p in archived_products}
+        archived_product_ids = {p.id for p in archived_products}
+        self.rows[Product] = [p for p in products if p.id not in archived_product_ids]
         schedules = self.rows[ServiceSchedule]
         self.archived_schedule_names = {normalized(name) for name in db.scalars(
             select(ServiceSchedule.name).where(ServiceSchedule.branch_id == branch.id,
@@ -100,7 +105,8 @@ class Catalog:
             ScheduleAssignment.branch_id == branch.id, ScheduleAssignment.business_id == branch.business_id,
         )
         promotion_ids = {p.id for p in self.rows[Promotion]}
-        self.assignments = [a for a in self.assignments if a.promotion_id is None or a.promotion_id in promotion_ids]
+        self.assignments = [a for a in self.assignments if a.product_id not in archived_product_ids
+                            and (a.promotion_id is None or a.promotion_id in promotion_ids)]
         self.primary_id = next((s.id for s in schedules if s.kind == "primary"), None)
         for model in ROOTS:
             self.by_id[model] = {r.id: r for r in self.rows[model]}
@@ -113,6 +119,8 @@ class Catalog:
 
     def fingerprint(self):
         result = [self.branch.id, sorted(self.archived_schedule_names)]
+        if self.archived_product_skus:
+            result.append(sorted(self.archived_product_skus))
         for model, rows in [*self.rows.items(), (ScheduleAssignment, self.assignments)]:
             fields = list(dict.fromkeys([
                 *(c.key for c in inspect(model).primary_key),
@@ -199,6 +207,9 @@ class CatalogCopy:
                                if item.kind == "additional" and item.id in used_schedules}
         for row in self.source.rows[model]:
             name = row.name
+            if model is Product and normalized(row.sku) in self.target.archived_product_skus:
+                self.conflicts.append(f"Productos · el código {row.sku} pertenece a un producto eliminado en destino.")
+                continue
             if model is ServiceSchedule:
                 if row.id not in used_schedules:
                     continue

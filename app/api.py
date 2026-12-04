@@ -292,7 +292,7 @@ def catalog_error(status_code: int, detail: str, code: str) -> CodedHTTPExceptio
     return CodedHTTPException(status_code=status_code, detail=detail, code=code)
 
 
-def scoped_catalog_entity(db: Session, user: AuthContext, model, entity_id: int):
+def scoped_catalog_entity(db: Session, user: AuthContext, model, entity_id: int, *, for_update: bool = False):
     statement = select(model).where(model.id == entity_id)
     if not user.is_superadmin:
         statement = statement.where(model.business_id == user.business_id)
@@ -300,7 +300,27 @@ def scoped_catalog_entity(db: Session, user: AuthContext, model, entity_id: int)
             statement = statement.where(model.branch_id == user.branch_id)
         elif user.branch_ids is not None:
             statement = statement.where(model.branch_id.in_(user.branch_ids))
+    if for_update:
+        return next(iter(lock_rows(db, statement, model)), None)
     return db.scalar(statement)
+
+
+def locked_pos_product(db: Session, user: AuthContext, product_id: int, *, include_archived: bool = False) -> Product:
+    product = scoped_catalog_entity(db, user, Product, product_id, for_update=True)
+    if product is None or (product.archived_at is not None and not include_archived):
+        raise catalog_error(404, "No encontramos ese producto", "CATALOG_RESOURCE_NOT_FOUND")
+    return product
+
+
+def locked_variant_product(db: Session, user: AuthContext, variant: ProductVariant) -> Product:
+    # Retain the variant routes' branch-scope check before taking the parent lock.
+    parent = db.get(Product, variant.product_id)
+    if parent is None:
+        raise HTTPException(404, "Product not found")
+    branch_for_user(db, user, parent.branch_id)
+    parent = locked_pos_product(db, user, parent.id)
+    db.refresh(variant)
+    return parent
 
 
 def scoped_area_for_user(
@@ -2567,6 +2587,10 @@ def get_catalog(
 ):
     branch = branch_for_user(db, user, branch_id)
     catalog = serialize_catalog(db, branch)
+    archived_ids = set(db.scalars(select(Product.id).where(
+        Product.branch_id == branch.id, Product.archived_at.is_not(None),
+    )))
+    catalog["products"] = [product for product in catalog["products"] if product["id"] not in archived_ids]
     staff_branch_view(catalog["branch"], user)
     return catalog
 
@@ -2903,7 +2927,7 @@ def update_product_order(
     db: Session = Depends(get_db),
 ):
     branch = branch_for_user(db, user, payload.branch_id)
-    product_scope = [Product.branch_id == branch.id]
+    product_scope = [Product.branch_id == branch.id, Product.archived_at.is_(None)]
     if payload.category_id is None:
         product_scope.append(Product.category_id.is_(None))
     else:
@@ -2939,13 +2963,7 @@ def update_product(
     user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
-    product = scoped_catalog_entity(db, user, Product, product_id)
-    if not product:
-        raise catalog_error(
-            404,
-            "No encontramos ese producto",
-            "CATALOG_RESOURCE_NOT_FOUND",
-        )
+    product = locked_pos_product(db, user, product_id)
     changes = payload.model_dump(exclude_unset=True)
     if "category_id" in changes and changes["category_id"] is not None:
         category = db.get(Category, changes["category_id"])
@@ -2968,6 +2986,24 @@ def update_product(
     }
 
 
+@api.delete("/catalog/products/{product_id}", status_code=204, tags=["catalog"])
+async def archive_product(
+    product_id: int,
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
+    db: Session = Depends(get_db),
+):
+    product = locked_pos_product(db, user, product_id, include_archived=True)
+    branch_for_user(db, user, product.branch_id)
+    if product.archived_at is None:
+        product.archived_at = utcnow()
+        set_product_availability(db, product, False)
+        audit(db, user, "product.archived", "product", product.id, product.business_id)
+        event = {"id": product.id, "branch_id": product.branch_id}
+        db.commit()
+        await hub.broadcast(event["branch_id"], "catalog.product_archived", event)
+    return Response(status_code=204)
+
+
 @api.post("/catalog/products/{product_id}/image", tags=["catalog"])
 async def upload_product_image(
     product_id: int,
@@ -2975,9 +3011,7 @@ async def upload_product_image(
     user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
-    product = scoped_catalog_entity(db, user, Product, product_id)
-    if not product:
-        raise catalog_error(404, "No encontramos ese producto", "CATALOG_RESOURCE_NOT_FOUND")
+    product = locked_pos_product(db, user, product_id)
     data = await file.read(PRODUCT_IMAGE_MAX_BYTES + 1)
     await file.close()
     content_type, extension = validate_product_image(data, file.content_type)
@@ -3006,9 +3040,7 @@ async def delete_product_image(
     user: AuthContext = Depends(require_roles("superadmin", "owner", "manager", "menu_manager")),
     db: Session = Depends(get_db),
 ):
-    product = scoped_catalog_entity(db, user, Product, product_id)
-    if not product:
-        raise catalog_error(404, "No encontramos ese producto", "CATALOG_RESOURCE_NOT_FOUND")
+    product = locked_pos_product(db, user, product_id)
     old_storage_path = product.image_storage_path
     product.image_storage_path = None
     product.image_url = None
@@ -3033,6 +3065,7 @@ def create_product_variant(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
     branch_for_user(db, user, product.branch_id)
+    product = locked_pos_product(db, user, product_id)
     duplicate = db.scalar(
         select(ProductVariant).where(
             ProductVariant.product_id == product.id,
@@ -3065,10 +3098,7 @@ def update_product_variant(
     variant = db.get(ProductVariant, variant_id)
     if not variant:
         raise HTTPException(status_code=404, detail="Variant not found")
-    product = db.get(Product, variant.product_id)
-    if not product:
-        raise HTTPException(status_code=404, detail="Product not found")
-    branch_for_user(db, user, product.branch_id)
+    product = locked_variant_product(db, user, variant)
     changes = payload.model_dump(exclude_unset=True)
     if changes.get("name"):
         duplicate = db.scalar(
@@ -3103,10 +3133,7 @@ def archive_product_variant(
     variant = db.get(ProductVariant, variant_id)
     if not variant:
         raise HTTPException(status_code=404, detail="Variant not found")
-    product = db.get(Product, variant.product_id)
-    if not product:
-        raise HTTPException(status_code=404, detail="Product not found")
-    branch_for_user(db, user, product.branch_id)
+    product = locked_variant_product(db, user, variant)
     variant.active = False
     sync_variant_availability(db, product)
     audit(db, user, "product.variant_archived", "product_variant", variant.id, product.business_id)
@@ -3549,13 +3576,7 @@ async def update_product_availability(
     ),
     db: Session = Depends(get_db),
 ):
-    product = scoped_catalog_entity(db, user, Product, product_id)
-    if not product:
-        raise catalog_error(
-            404,
-            "No encontramos ese producto",
-            "CATALOG_RESOURCE_NOT_FOUND",
-        )
+    product = locked_pos_product(db, user, product_id)
     previous = product.available
     set_product_availability(db, product, payload.available)
     result = {
@@ -3588,12 +3609,11 @@ async def update_variant_availability(
     db: Session = Depends(get_db),
 ):
     variant = db.get(ProductVariant, variant_id)
-    product = db.get(Product, variant.product_id) if variant else None
-    if not variant or not variant.active or not product:
+    if not variant:
         raise HTTPException(404, "No encontramos esa variante")
-    branch_for_user(db, user, product.branch_id)
-    # Serialize updates of sibling variants on the parent row.
-    db.scalar(select(Product).where(Product.id == product.id).with_for_update())
+    product = locked_variant_product(db, user, variant)
+    if not variant.active:
+        raise HTTPException(404, "No encontramos esa variante")
     previous = variant.available
     variant.available = payload.available
     sync_variant_availability(db, product)
@@ -3658,6 +3678,9 @@ async def import_catalog_csv(
     parsed: list[dict] = []
     errors: list[dict] = []
     seen_skus: set[str] = set()
+    archived_skus = set(db.scalars(select(Product.sku).where(
+        Product.branch_id == branch.id, Product.archived_at.is_not(None),
+    )))
     for row_number, row in enumerate(reader, start=2):
         try:
             sku = (row.get("sku") or "").strip()
@@ -3667,6 +3690,8 @@ async def import_catalog_csv(
                 raise ValueError("sku, name and category cannot be empty")
             if sku in seen_skus:
                 raise ValueError("duplicate sku in CSV")
+            if sku in archived_skus:
+                raise ValueError("El código pertenece a un producto eliminado")
             seen_skus.add(sku)
             price = money(row.get("price"))
             if price <= 0:
@@ -3729,9 +3754,11 @@ async def import_catalog_csv(
             db.add(category)
             db.flush()
             categories[row["category"].lower()] = category
-        product = db.scalar(
-            select(Product).where(Product.branch_id == branch.id, Product.sku == row["sku"])
-        )
+        product = db.scalar(select(Product).where(
+            Product.branch_id == branch.id, Product.sku == row["sku"],
+        ).with_for_update())
+        if product is not None and product.archived_at is not None:
+            raise HTTPException(409, "El código pertenece a un producto eliminado")
         if not product:
             product = Product(
                 business_id=branch.business_id,

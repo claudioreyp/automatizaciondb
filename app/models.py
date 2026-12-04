@@ -294,6 +294,7 @@ class Product(Base, TimestampMixin):
     )
     product_type: Mapped[str] = mapped_column(String(20), default="standard")
     available: Mapped[bool] = mapped_column(Boolean, default=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     track_stock: Mapped[bool] = mapped_column(Boolean, default=False)
     preparation_station: Mapped[str] = mapped_column(String(80), default="kitchen")
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
