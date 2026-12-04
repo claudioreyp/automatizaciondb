@@ -61,6 +61,13 @@ def commercial_link_cipher(issuer, environment: str, persona_id: str) -> Fernet:
 def issuer_credentials(issuer, environment: str = "production") -> ProviderCredentials:
     if os.getenv("FISCAL_COMMERCIAL_ENABLED", "").lower() == "true" or environment == "development":
         production = environment == "production"
+        if production and getattr(issuer, "shared_issuer_id", None) is not None:
+            source = issuer.shared_issuer
+            if (source is None or source.id == issuer.id or source.shared_issuer_id is not None
+                    or source.business_id != issuer.business_id or source.ruc != issuer.ruc
+                    or source.environment != "production" or source.provider_persona_id != issuer.provider_persona_id):
+                raise ValueError("FISCAL_LINK_CREDENTIAL_UNAVAILABLE")
+            issuer = source
         persona = issuer.provider_persona_id if production else issuer.development_persona_id
         encrypted = issuer.provider_token_ciphertext if production else issuer.development_token_ciphertext
         if not persona or not encrypted:

@@ -132,6 +132,14 @@ class Membership(Base, TimestampMixin):
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class BranchPreference(Base):
+    __tablename__ = "branch_preferences"
+
+    auth_user_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), primary_key=True)
+    branch_id: Mapped[int] = mapped_column(ForeignKey("branches.id", ondelete="CASCADE"), nullable=False)
+
+
 class AuthSecurityState(Base, TimestampMixin):
     __tablename__ = "auth_security_states"
 

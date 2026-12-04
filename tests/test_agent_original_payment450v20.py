@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 
 from app import api
 from app.database import SessionLocal, engine
@@ -532,4 +533,4 @@ def test_dispatched_without_kitchen_rejects_new_initial_receipt_before_storage(c
 
 
 def test_offline_environment_is_memory_only():
-    assert str(engine.url) == "sqlite+pysqlite:///:memory:"
+    assert engine.url == make_url("sqlite+pysqlite:///:memory:")

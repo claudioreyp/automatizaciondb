@@ -4,15 +4,16 @@ from hashlib import sha256
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
-from sqlalchemy import or_, select, text
+from sqlalchemy import exists, or_, select, text
 from sqlalchemy.exc import IntegrityError
 
 from ..device_auth import aware
-from ..models import utcnow
+from ..models import Branch, Membership, utcnow
 from ..services import audit
 from .models import FiscalIssuer, FiscalSeries
 from .security import ProviderCredentials, commercial_link_cipher, issuer_credentials, pilot_link_cipher
-from .service import fail, issuer_for
+from .schemas import BusinessFiscalConnection, EstablishmentCode, SettingsInput, StrictModel
+from .service import fail, issuer_for, profile_data, save_settings
 from .transport import ApiSunatClient, ProviderError
 
 
@@ -40,6 +41,21 @@ class LinkStatus(BaseModel):
     factura_series: str | None
     checked_at: str | None
     issuance_enabled: bool
+    version: int = 0
+    business_connections: list[BusinessFiscalConnection] = Field(default_factory=list)
+    shared_issuer_id: int | None = None
+    establishment_code: str | None = None
+
+
+class SharedLinkInput(StrictModel):
+    source_issuer_id: int = Field(gt=0)
+    source_version: int = Field(ge=1)
+    expected_version: int = Field(ge=0)
+    confirmed_ruc: str = Field(pattern=r"^[0-9]{11}$")
+    establishment_code: EstablishmentCode
+    boleta_series: str = Field(pattern=r"^B[A-Z0-9]{3}$")
+    factura_series: str | None = Field(default=None, pattern=r"^F[A-Z0-9]{3}$")
+    identity_confirmed: bool
 
 
 REQUEST_SCHEMA = {"requestBody": {"required": True, "content": {
@@ -172,7 +188,12 @@ def get_status(db, user, settings, environment):
             "legal_name": issuer.legal_name if ready else None, "tax_regime": issuer.tax_regime if ready else None,
             "configured": configured, "boleta_series": series.get("03"), "factura_series": series.get("01"),
             "checked_at": aware(checked).isoformat() if checked else None,
-            "issuance_enabled": configured and environment == "production" and settings.production_issuance_enabled}
+            "business_connections": business_connections(db, user, issuer) if environment == "production" else [],
+            "shared_issuer_id": issuer.shared_issuer_id if ready and environment == "production" else None,
+            "establishment_code": issuer.establishment_code if ready else None,
+            "version": issuer.version if issuer else 0,
+            "issuance_enabled": configured and environment == "production" and settings.production_issuance_enabled
+                                and not issuer.business_regime_changed}
 
 
 def _check_persona(db, issuer, form):
@@ -208,6 +229,109 @@ def _assign_series(db, issuer, environment, requested):
             fail("FISCAL_LINK_NUMBERING", "APISUNAT registra un número posterior al reservado en el POS. Concilia esta serie.", 409)
 
 
+def _connection_query(user, issuer):
+    # A source branch must be accessible to this owner, even within the same business.
+    query = select(FiscalIssuer, Branch.name).join(Branch, Branch.id == FiscalIssuer.branch_id).where(
+        FiscalIssuer.business_id == user.business_id, Branch.business_id == user.business_id,
+        Branch.id != user.branch_id, Branch.active.is_(True), Branch.archived_at.is_(None),
+        FiscalIssuer.environment == "production", FiscalIssuer.shared_issuer_id.is_(None),
+        FiscalIssuer.provider_token_ciphertext.is_not(None), FiscalIssuer.provider_link_checked_at.is_not(None),
+        FiscalIssuer.verified_at.is_not(None))
+    if user.staff_member_id is None:
+        access = exists().where(Membership.auth_user_id == user.user_id, Membership.business_id == user.business_id,
+                                Membership.active.is_(True), Membership.role == "owner",
+                                or_(Membership.branch_id.is_(None), Membership.branch_id == Branch.id))
+        query = query.where(access)
+    if user.staff_member_id is not None or user.branch_ids is not None:
+        query = query.where(Branch.id.in_(user.branch_ids or ()))
+    if issuer:
+        query = query.where(FiscalIssuer.ruc == issuer.ruc)
+        if issuer.shared_issuer_id is not None:
+            query = query.where(FiscalIssuer.id == issuer.shared_issuer_id)
+    return query
+
+
+def business_connections(db, user, issuer):
+    if (not user.verified_account_session or "owner" not in {user.role, *user.roles}
+            or issuer and issuer.provider_token_ciphertext is not None):
+        return []
+    return [BusinessFiscalConnection(issuer_id=row.id, branch_name=name, legal_name=row.legal_name,
+                ruc=row.ruc, tax_regime=row.tax_regime, version=row.version)
+            for row, name in db.execute(_connection_query(user, issuer).order_by(Branch.name, Branch.id))]
+
+
+def _provider_series(credentials, settings, ruc, selected):
+    provider = ApiSunatClient(credentials, settings=settings)
+    requested = {}
+    try:
+        for kind, name in selected.items():
+            result = provider.check_connection(kind, name)
+            if result.get("ruc") is not None and str(result["ruc"]) != ruc:
+                fail("FISCAL_LINK_IDENTITY", "El RUC devuelto por APISUNAT difiere de la ficha.", 422)
+            previous = int(result["lastNumber"] or 0)
+            if previous >= 99999999 or int(result["suggestedNumber"]) != previous + 1:
+                fail("FISCAL_LINK_NUMBERING", "Revisa el correlativo de esta serie en APISUNAT.", 409)
+            requested[kind, name] = previous
+    except ProviderError:
+        fail("FISCAL_LINK_UNVERIFIED", "APISUNAT no pudo verificar la credencial y las series indicadas.", 502)
+    return requested
+
+
+def save_shared_link(db, user, settings, form):
+    if not settings.commercial or not user.verified_account_session or "owner" not in {user.role, *user.roles}:
+        fail("FISCAL_OWNER_REQUIRED", "Ingresa con la cuenta del dueño para vincular las sucursales.", 403)
+    issuer = issuer_for(db, user)
+    if (issuer and issuer.provider_token_ciphertext is not None) or not form.identity_confirmed:
+        fail("FISCAL_LINK_IDENTITY", "Revisa la identidad del emisor y el establecimiento.", 409)
+    query = _connection_query(user, issuer).where(FiscalIssuer.id == form.source_issuer_id,
+        FiscalIssuer.ruc == form.confirmed_ruc, FiscalIssuer.version == form.source_version)
+    source = db.scalar(query)
+    if not source or (issuer.version if issuer else 0) != form.expected_version:
+        fail("FISCAL_LINK_CONFLICT", "Revisa la conexión disponible y la ficha de esta sucursal.", 409)
+    if form.factura_series and source.tax_regime == "NRUS":
+        fail("FISCAL_LINK_REGIME", "El Nuevo RUS solo permite vincular una serie de boleta.", 422)
+    try:
+        credentials = issuer_credentials(source)
+    except ValueError:
+        fail("FISCAL_LINK_UNVERIFIED", "La conexión del negocio requiere verificación.", 409)
+    source_checked = source.provider_link_checked_at
+    target_checked = issuer.provider_link_checked_at if issuer else None
+    db.rollback()
+    selected = {"03": form.boleta_series}
+    if form.factura_series:
+        selected["01"] = form.factura_series
+    numbers = _provider_series(credentials, settings, form.confirmed_ruc, selected)
+    source = db.scalar(query.with_for_update(of=FiscalIssuer).execution_options(populate_existing=True))
+    issuer = issuer_for(db, user, lock=True)
+    if (not source or source.provider_link_checked_at != source_checked
+            or (issuer.version if issuer else 0) != form.expected_version
+            or (issuer.provider_link_checked_at if issuer else None) != target_checked):
+        fail("FISCAL_LINK_CONFLICT", "La configuración cambió. Vuelve a verificar las series.", 409)
+    use_business_profile = issuer is None or issuer.tax_regime != source.tax_regime
+    profile = profile_data(source if use_business_profile else issuer)
+    profile.pop("version")
+    if use_business_profile:
+        # Product identifiers are local. A verified commercial rate applies to products by default.
+        profile["tax_profiles"] = {k: v for k, v in source.tax_profiles.items() if k == "delivery"}
+    profile["legal_name"] = source.legal_name
+    profile["establishment_code"] = form.establishment_code
+    try:
+        save_settings(db, user, SettingsInput(**profile, series=[], expected_version=form.expected_version,
+                                             verification_confirmed=True))
+        issuer = issuer_for(db, user)
+        _assign_series(db, issuer, "production", numbers)
+        issuer.shared_issuer_id = source.id
+        issuer.provider_persona_id = credentials.persona_id
+        issuer.provider_link_checked_at = utcnow()
+        audit(db, user, "fiscal.provider_link.shared", "fiscal_issuer", issuer.id, issuer.business_id,
+              {"source_issuer_id": source.id, "series": selected}, branch_id=issuer.branch_id)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        fail("FISCAL_LINK_SERIES_CONFLICT", "La ficha o la serie ya fue asignada. Revisa la sucursal.", 409)
+    return get_status(db, user, settings, "production")
+
+
 def save_link(db, user, settings, form):
     if not settings.commercial:
         if form.environment != "production" or not form.factura_series:
@@ -217,6 +341,8 @@ def save_link(db, user, settings, form):
     issuer = issuer_for(db, user)
     if not settings.matches_issuer(issuer):
         fail("FISCAL_LINK_PROFILE", "Guarda primero la ficha fiscal de la sucursal.", 409)
+    if form.environment == "production" and issuer.shared_issuer_id is not None:
+        fail("FISCAL_LINK_SHARED", "Edita las series desde la conexión compartida del negocio.", 409)
     if not form.identity_confirmed or form.confirmed_ruc != issuer.ruc:
         fail("FISCAL_LINK_IDENTITY", "Coteja el RUC y el personaId en la ficha de APISUNAT.", 422)
     if form.factura_series and issuer.tax_regime == "NRUS":
@@ -237,22 +363,10 @@ def save_link(db, user, settings, form):
     ruc = issuer.ruc
     # Do not occupy a database connection while the external service validates the token.
     db.rollback()
-    provider = ApiSunatClient(credentials, settings=settings)
     selected = {"03": form.boleta_series}
     if form.factura_series:
         selected["01"] = form.factura_series
-    requested = {}
-    try:
-        for kind, name in selected.items():
-            result = provider.check_connection(kind, name)
-            if result.get("ruc") is not None and str(result["ruc"]) != ruc:
-                fail("FISCAL_LINK_IDENTITY", "El RUC devuelto por APISUNAT difiere de la ficha.", 422)
-            previous = int(result["lastNumber"] or 0)
-            if previous >= 99999999 or int(result["suggestedNumber"]) != previous + 1:
-                fail("FISCAL_LINK_NUMBERING", "Revisa el correlativo de esta serie en APISUNAT.", 409)
-            requested[kind, name] = previous
-    except ProviderError:
-        fail("FISCAL_LINK_UNVERIFIED", "APISUNAT no pudo verificar la credencial y las series indicadas.", 502)
+    requested = _provider_series(credentials, settings, ruc, selected)
 
     issuer = issuer_for(db, user, lock=True)
     if not issuer or issuer.version != version or issuer.ruc != ruc:

@@ -20,14 +20,15 @@ from app.auth import get_current_user
 from app.database import SessionLocal, engine
 from app.errors import CodedHTTPException
 from app.fiscal import padron
+from app.fiscal import service
 from app.fiscal.api import router
 from app.fiscal.config import FiscalSettings
 from app.fiscal.models import FiscalDocument, FiscalIssuer, FiscalSeries
 from app.fiscal.owner_link import LinkInput, save_link
 from app.fiscal.security import issuer_credentials
 from app.fiscal.transport import ApiSunatClient
-from app.models import Branch
-from test_fiscal_core import actor, settings_body
+from app.models import Branch, Category, Membership, Product
+from test_fiscal_core import actor, add_sale, reserve, settings_body
 
 
 PREFIX = "/api/v1/fiscal"
@@ -93,6 +94,119 @@ def link(env="production", **changes):
 def save_profile(client, **changes):
     result = client.put(PREFIX + "/settings", json=profile(**changes))
     assert result.status_code == 200, result.text
+
+
+@pytest.mark.parametrize("regime", ["RMT", "NRUS"])
+def test_owner_shares_only_the_business_connection_and_rotations(setup_pos, tenant, regime):
+    client, session, owner, numbers, calls = setup_pos
+    save_profile(client, tax_regime=regime)
+    invoice = None if regime == "NRUS" else "F021"
+    assert client.put(PREFIX + "/link", json=link(factura_series=invoice)).status_code == 200
+    with SessionLocal.begin() as db:
+        source = db.scalar(select(FiscalIssuer))
+        sibling = Branch(business_id=owner.business_id, name="La Tiendita", slug="tiendita")
+        db.add(sibling)
+        db.flush()
+        first_id, sibling_id, ruc = source.id, sibling.id, source.ruc
+        db.add(Membership(auth_user_id=owner.user_id, role="owner", business_id=owner.business_id))
+
+    local = replace(owner, branch_id=sibling_id)
+    session["user"] = local
+    choices = client.get(PREFIX + "/settings").json()["business_connections"]
+    assert [(c["issuer_id"], c["ruc"]) for c in choices] == [(first_id, ruc)]
+    assert not client.get(PREFIX + "/sales-profile").json()["production_enabled"]
+    form = {"source_issuer_id": first_id, "source_version": choices[0]["version"], "expected_version": 0,
+            "confirmed_ruc": ruc, "identity_confirmed": True, "establishment_code": "0014",
+            "boleta_series": "B022", "factura_series": "F022" if invoice else None}
+    shared = PREFIX + "/link/shared"
+    if not invoice:
+        assert client.put(shared, json={**form, "factura_series": "F022"}).json()["code"] == "FISCAL_LINK_REGIME"
+    assert client.put(shared, json={**form, "boleta_series": "B021"}).json()["code"] == "FISCAL_LINK_SERIES_CONFLICT"
+    numbers["B022"] = 12
+    result = client.put(shared, json=form)
+    assert result.status_code == 200, result.text
+    assert result.json()["shared_issuer_id"] == first_id and result.json()["establishment_code"] == "0014"
+    assert result.json()["issuance_enabled"]
+    assert {r["series"] for r in client.get(PREFIX + "/sales-profile").json()["issuer"]["series"]} == (
+        {"B022", "F022"} if invoice else {"B022"})
+    assert client.put(shared, json=form).status_code == 409
+    settings = client.get(PREFIX + "/settings").json()["issuer"]
+    assert [r["last_number"] for r in settings["series"] if r["series"] == "B022"] == [12]
+    session["user"] = owner
+    refreshed = "PRD_test-only-renewed-12345"
+    assert client.put(PREFIX + "/link", json=link(persona_token=refreshed, factura_series=invoice)).status_code == 200
+    with SessionLocal.begin() as db:
+        branch = db.scalar(select(FiscalIssuer).where(FiscalIssuer.branch_id == sibling_id))
+        assert branch.provider_token_ciphertext is None
+        assert issuer_credentials(branch).persona_token == refreshed
+        assert db.get(FiscalIssuer, first_id).establishment_code == "0000"
+    if invoice:
+        save_profile(client, expected_version=1, tax_regime="NRUS")
+        session["user"] = local
+        assert not client.get(PREFIX + "/sales-profile").json()["production_enabled"]
+        assert client.get(PREFIX + "/settings").json()["business_regime_changed"]
+        changed = client.get(PREFIX + "/link").json()
+        assert client.put(shared, json={**form, "expected_version": changed["version"],
+            "source_version": changed["business_connections"][0]["version"], "factura_series": None}).status_code == 200
+        assert client.get(PREFIX + "/sales-profile").json()["issuer"]["tax_regime"] == "NRUS"
+    session["user"] = replace(local, branch_id=tenant["other_branch_id"], business_id=tenant["other_business_id"])
+    assert not client.get(PREFIX + "/settings").json()["business_connections"]
+    assert client.put(shared, json=form).status_code == 409
+    session["user"] = replace(local, branch_ids=(sibling_id,))
+    assert not client.get(PREFIX + "/link").json()["business_connections"]
+    assert client.put(shared, json={**form, "expected_version": settings["version"]}).status_code == 409
+    with SessionLocal.begin() as db:
+        original_invite = db.scalar(select(Membership).where(Membership.auth_user_id == owner.user_id))
+        original_invite.branch_id = sibling_id
+        original_invite.role = "cashier"
+    session["user"] = replace(local, staff_member_id=15, branch_ids=(owner.branch_id, sibling_id))
+    assert [c["issuer_id"] for c in client.get(PREFIX + "/link").json()["business_connections"]] == [first_id]
+
+
+@pytest.mark.parametrize("kind, prefix", [("01", "F"), ("03", "B")])
+def test_shared_connection_parallel_sales_have_distinct_series(setup_pos, tenant, kind, prefix):
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Requires isolated PostgreSQL row locks")
+    client, session, owner, numbers, _ = setup_pos
+    numbers[prefix + "021"] = 4
+    save_profile(client)
+    assert client.put(PREFIX + "/link", json=link()).status_code == 200
+    with SessionLocal.begin() as db:
+        sibling = Branch(business_id=owner.business_id, name="Sucursal", slug="sucursal")
+        db.add(sibling)
+        db.add(Membership(auth_user_id=owner.user_id, role="owner", business_id=owner.business_id))
+        db.flush()
+        category = Category(business_id=owner.business_id, branch_id=sibling.id, name="Carta")
+        db.add(category)
+        db.flush()
+        product = Product(business_id=owner.business_id, branch_id=sibling.id, category_id=category.id,
+                          name="Producto", sku="PRODUCTO-SEDE", price=20)
+        db.add(product)
+        db.flush()
+        local = replace(owner, branch_id=sibling.id)
+        orders = (add_sale(db, tenant).id,
+                  add_sale(db, dict(tenant, branch_id=sibling.id, product_id=product.id), number="SYN-2").id)
+    session["user"] = local
+    source = client.get(PREFIX + "/link").json()["business_connections"][0]
+    saved = client.put(PREFIX + "/link/shared", json={"source_issuer_id": source["issuer_id"],
+        "source_version": source["version"], "expected_version": 0, "confirmed_ruc": source["ruc"],
+        "identity_confirmed": True, "establishment_code": "0014", "boleta_series": "B022", "factura_series": "F022"})
+    assert saved.status_code == 200, saved.text
+    barrier = Barrier(2)
+    buyer = {"document_type": "RUC", "document_number": "20100070970", "name": "Cliente de prueba"} if kind == "01" else {}
+
+    def sell(user, order_id):
+        barrier.wait(timeout=10)
+        with SessionLocal.begin() as db:
+            doc, intent = reserve(db, user, order_id, key="local-retry", document_type=kind, customer=buyer)
+            row_id, identity = doc.id, (doc.series, doc.number, doc.snapshot["issuer"]["establishment_code"])
+        with SessionLocal.begin() as db:
+            assert service.create_document(db, user, intent, "local-retry").id == row_id
+        return identity
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(sell, (owner, local), orders))
+    assert results == [(prefix + "021", 5, "0000"), (prefix + "022", 1, "0014")]
 
 
 def test_optional_verification_note_on_commercial_profile(setup_pos):

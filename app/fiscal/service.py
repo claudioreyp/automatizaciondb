@@ -67,7 +67,7 @@ def allowed_types(issuer: FiscalIssuer) -> list[str]:
 
 def profile_data(issuer: FiscalIssuer) -> dict:
     return {key: (amount(getattr(issuer, key)) if key == "default_tax_rate" else getattr(issuer, key))
-            for key in ("environment", "ruc", "legal_name", "address", "ubigeo", "currency", "tax_regime",
+            for key in ("environment", "ruc", "legal_name", "address", "establishment_code", "ubigeo", "currency", "tax_regime",
                         "verification_note", "default_affectation", "default_tax_rate", "reduced_rate_verified",
                         "tax_profiles", "version")}
 
@@ -166,7 +166,7 @@ def save_settings(db: Session, user: AuthContext, data: SettingsInput) -> dict:
         db.add(issuer)
     values = data.model_dump(mode="json", exclude={"series", "expected_version", "verification_confirmed"})
     if data.expected_version:
-        for omitted in {"verification_note", "address", "ubigeo"} - data.model_fields_set:
+        for omitted in {"verification_note", "address", "ubigeo", "establishment_code"} - data.model_fields_set:
             values.pop(omitted)
     values["default_tax_rate"] = data.default_tax_rate
     if data.tax_regime == "NRUS":
@@ -389,6 +389,7 @@ def note_snapshot(db: Session, user: AuthContext, issuer: FiscalIssuer, order: O
                   original_document_id=original.id, original_file_name=original.file_name,
                   original_document_type=original.document_type,
                   issued_at=utcnow().astimezone(ZoneInfo("America/Lima")).date().isoformat())
+    result["issuer"]["establishment_code"] = original.snapshot["issuer"].get("establishment_code", "0000")
     # Preserve snapshots and hashes of historical practice requests without this field.
     result.pop("reason_code", None)
     if data.reason_code is not None:
@@ -423,6 +424,8 @@ def prepare_preview(db: Session, user: AuthContext, data: PreviewInput, *, lock=
     issuer = issuer_for(db, user, lock=lock)
     if not issuer or not issuer.verified_at:
         fail("ISSUER_NOT_CONFIGURED", "Configura y confirma los datos fiscales de esta sucursal", 422)
+    if issuer.business_regime_changed:
+        fail("FISCAL_LINK_REGIME", "El régimen del emisor cambió. Confirma la conexión del negocio para esta sucursal.", 409)
     settings = FiscalSettings.from_env()
     issues = []
     if issuer.environment == "production" or settings.hosted:

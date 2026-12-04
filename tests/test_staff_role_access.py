@@ -52,6 +52,56 @@ def second_register(tenant):
         return register.id
 
 
+def test_last_branch_is_account_specific_and_revalidated(client, tenant, staff_session):
+    principal = tenant["branch_id"]
+    with SessionLocal.begin() as db:
+        branch = Branch(business_id=tenant["business_id"], name="La tiendita", slug="tiendita")
+        db.add(branch)
+        db.flush()
+        store = branch.id
+    owner = staff_session(["owner"], branches=[principal, store])
+    other = staff_session(["owner"], branches=[principal, store])
+    waiter = staff_session(["waiter"], branches=[store])
+    context = "/api/v1/context"
+    select = f"{context}/preferred-branch/"
+    first = client.get(context, headers=owner).json()
+    assert [branch["id"] for branch in first["branches"]] == [store, principal]
+    assert first["preferred_branch_id"] == principal
+    for branch in [store, principal, store]:
+        assert client.put(f"{select}{branch}", headers=owner).status_code == 204
+        assert client.get(context, headers=owner).json()["preferred_branch_id"] == branch
+    assert client.get(context, headers=other).json()["preferred_branch_id"] == principal
+    assert client.get(context, headers=waiter).json()["preferred_branch_id"] == store
+    assert client.put(f"{select}{principal}", headers=waiter).status_code == 403
+    assert client.put(f"{select}{tenant['other_branch_id']}", headers=owner).status_code == 403
+    with SessionLocal.begin() as db:
+        db.get(Branch, store).active = False
+    assert client.get(context, headers=owner).json()["preferred_branch_id"] == principal
+    assert client.get(context, headers=waiter).json()["preferred_branch_id"] is None
+
+
+def test_creating_a_local_cashier_keeps_current_branch(client, tenant, auth_headers):
+    with SessionLocal.begin() as db:
+        sibling = Branch(business_id=tenant["business_id"], name="La tiendita", slug="tiendita")
+        db.add(sibling)
+        db.flush()
+        second = sibling.id
+        register = CashRegister(business_id=tenant["business_id"], branch_id=second, name="Caja")
+        db.add(register)
+        db.flush()
+        second_register_id = register.id
+    payload = {"first_name": "Nueva", "last_name": "Cajera", "pin": "3712", "roles": ["cashier"],
+               "branch_ids": [tenant["branch_id"], second], "cash_register_ids": [tenant["register_id"], second_register_id]}
+    headers = {**auth_headers, "X-Branch-Id": str(second), "Idempotency-Key": "local-cashier"}
+    assert client.post("/api/v1/settings/members", json=payload, headers=headers).status_code == 422
+    payload.update(branch_ids=[tenant["branch_id"]], cash_register_ids=[tenant["register_id"]])
+    assert client.post("/api/v1/settings/members", json=payload, headers=headers).status_code == 422
+    payload.update(branch_ids=[second], cash_register_ids=[second_register_id])
+    created = client.post("/api/v1/settings/members", json=payload, headers=headers)
+    assert created.status_code == 201, created.text
+    assert created.json()["branch_ids"] == [second]
+
+
 def test_cut_history_filters_and_options_cover_all_authorized_pages(client, tenant, staff_session, auth_headers):
     register = tenant["register_id"]
     second = second_register(tenant)

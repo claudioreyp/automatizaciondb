@@ -4,7 +4,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
 from ..models import TimestampMixin, utcnow
@@ -33,12 +33,15 @@ class FiscalIssuer(Base, TimestampMixin):
     ruc: Mapped[str] = mapped_column(String(11))
     legal_name: Mapped[str] = mapped_column(String(180))
     address: Mapped[str] = mapped_column(String(300))
+    establishment_code: Mapped[str] = mapped_column(String(4), default="0000", server_default="0000")
     ubigeo: Mapped[str] = mapped_column(String(6))
     currency: Mapped[str] = mapped_column(String(3), default="PEN")
     tax_regime: Mapped[str] = mapped_column(String(20))
     provider_persona_id: Mapped[str | None] = mapped_column(String(100))
     provider_token_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
     provider_link_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    shared_issuer_id: Mapped[int | None] = mapped_column(ForeignKey("fiscal_issuers.id"))
+    shared_issuer: Mapped["FiscalIssuer | None"] = relationship(remote_side=[id], foreign_keys=[shared_issuer_id])
     development_persona_id: Mapped[str | None] = mapped_column(String(100))
     development_token_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
     development_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -49,6 +52,10 @@ class FiscalIssuer(Base, TimestampMixin):
     reduced_rate_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     tax_profiles: Mapped[dict] = mapped_column(JSON, default=dict)
     version: Mapped[int] = mapped_column(Integer, default=1)
+
+    @property
+    def business_regime_changed(self) -> bool:
+        return bool(self.shared_issuer_id and self.shared_issuer and self.shared_issuer.tax_regime != self.tax_regime)
 
 
 class FiscalTaxProfile(Base):

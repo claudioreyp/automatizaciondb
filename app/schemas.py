@@ -49,6 +49,15 @@ class BranchCreate(ApiModel):
     agent_context_notes: str | None = Field(default=None, max_length=5000)
 
 
+class AdditionalBranchCreate(BranchCreate):
+    copy_menu_from_branch_id: int | None = Field(default=None, gt=0)
+
+
+class BranchMenuCopy(ApiModel):
+    source_branch_id: int = Field(gt=0)
+    preview_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class BranchUpdate(ApiModel):
     name: str | None = None
     address: str | None = None

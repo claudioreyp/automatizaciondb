@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, selectinload
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -26,6 +28,7 @@ from .agent_order_changes import attach_recent_agent_order_changes
 from .order_folios import parse_order_folio
 from .table_lifecycle import active_table_clause, ensure_tables_active, ensure_tables_archivable, lock_rows, lock_tables
 from .product_access import POS_MODULES, POS_PLAN, full_pos_modules
+from .branch_catalog_copy import CatalogCopy, independent_photos, lock_branches
 from .integration_package import integration_package
 from .agent_context import agent_context
 from .agent_checkout import (AGENT_SOURCES, ensure_dispatch, ensure_request_upload, payment_request, ready_event,
@@ -80,6 +83,7 @@ from .command_revisions import effective_ticket_context, effective_ticket_items
 from .models import (
     AuditEvent,
     Branch,
+    BranchPreference,
     Business,
     CashMovement,
     CashRegister,
@@ -125,7 +129,8 @@ from .schemas import (
     AreaArchiveRequest,
     AreaCreate,
     AreaUpdate,
-    BranchCreate,
+    AdditionalBranchCreate,
+    BranchMenuCopy,
     BranchUpdate,
     BusinessCreate,
     BusinessUpdate,
@@ -1518,10 +1523,15 @@ async def create_invitation(
     business = db.get(Business, payload.business_id)
     if not business:
         raise HTTPException(status_code=404, detail="Business not found")
-    if payload.branch_id:
-        branch = db.get(Branch, payload.branch_id)
+    requires_branch = payload.role in {"cashier", "waiter", "dispatcher"}
+    if requires_branch and payload.branch_id is None:
+        raise HTTPException(status_code=422, detail="Selecciona una sucursal activa para invitar a este miembro.")
+    if payload.branch_id is not None:
+        branch = db.get(Branch, payload.branch_id, with_for_update={"read": True})
         if not branch or branch.business_id != business.id:
             raise HTTPException(status_code=422, detail="Branch does not belong to business")
+        if requires_branch and (not branch.active or branch.archived_at is not None):
+            raise HTTPException(status_code=422, detail="La sucursal de la invitación debe estar activa.")
     invitation, raw_token = create_invitation_record(
         db,
         user,
@@ -1650,6 +1660,9 @@ def restaurant_context(
             )
             branch_statement = branch_statement.where(Branch.id.in_(allowed_branch_ids or [-1]))
     branches = list(db.scalars(branch_statement.order_by(Branch.name)))
+    available = {item.id for item in branches if item.active and item.archived_at is None}
+    preferred = db.get(BranchPreference, (user.user_id, resolved)) if available and not user.device_id else None
+    initial_branch_id = preferred.branch_id if preferred and preferred.branch_id in available else min(available, default=None)
     fiscal_access = {}
     if ((user.device_id and user.staff_member_id or user.verified_account_session)
             and (os.getenv("FISCAL_LOCAL_ENABLED", "").lower() == "true"
@@ -1695,12 +1708,29 @@ def restaurant_context(
     return {
         "business": serialize_business(db, business),
         "branches": [staff_branch_view(serialize_branch(item), user) for item in branches],
+        "preferred_branch_id": initial_branch_id,
         "role": user.role,
         "roles": sorted(effective_roles(db, user, resolved)),
         **fiscal_access,
         "branch_ids": user.branch_ids,
         "cash_register_ids": user.cash_register_ids,
     }
+
+
+@api.put("/context/preferred-branch/{branch_id}", status_code=204, tags=["restaurant"])
+def remember_branch(branch_id: int, user: AuthContext = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.device_id:
+        raise HTTPException(403, "El acceso por PIN está vinculado a la sucursal del terminal.")
+    business_id = scoped_business_id(user, None)
+    ensure_branch_scope(user, business_id, branch_id)
+    require_active_scope(db, business_id, branch_id)
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    statement = insert(BranchPreference).values(auth_user_id=user.user_id, business_id=business_id, branch_id=branch_id)
+    db.execute(statement.on_conflict_do_update(
+        index_elements=["auth_user_id", "business_id"], set_={"branch_id": branch_id},
+    ))
+    db.commit()
+    return Response(status_code=204)
 
 
 @api.get("/branches", tags=["branches"])
@@ -1738,14 +1768,31 @@ def list_branches(
 @api.post("/branches", status_code=201, tags=["branches"])
 def create_branch_endpoint(
     business_id: int,
-    payload: BranchCreate,
+    payload: AdditionalBranchCreate,
     user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
     db: Session = Depends(get_db),
 ):
     ensure_business_scope(user, business_id)
-    branch = Branch(business_id=business_id, **payload.model_dump())
+    source = None
+    copy_key = None
+    if payload.copy_menu_from_branch_id is not None:
+        source = catalog_source(db, user, business_id, payload.copy_menu_from_branch_id)
+        lock_branches(db, source.id)
+        copy_key = issuance_fingerprint(payload)
+        previous = get_idempotent_response(db, "branch.create.with-menu", copy_key, business_id)
+        if previous:
+            return serialize_branch(branch_for_user(db, user, previous["branch_id"]))
+        if db.scalar(select(Branch.id).where(Branch.business_id == business_id, Branch.slug == payload.slug)):
+            raise HTTPException(409, "Ya existe una sucursal con ese slug.")
+    branch = Branch(business_id=business_id, **payload.model_dump(exclude={"copy_menu_from_branch_id"}))
     db.add(branch)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if db.scalar(select(Branch.id).where(Branch.business_id == business_id, Branch.slug == payload.slug)):
+            raise HTTPException(409, "Ya existe una sucursal con ese slug.")
+        raise
     get_or_create_branch_settings(db, branch)
     get_or_create_primary_schedule(db, branch)
     db.add(DiningArea(business_id=business_id, branch_id=branch.id, name="Salón principal"))
@@ -1758,8 +1805,66 @@ def create_branch_endpoint(
         )
     )
     audit(db, user, "branch.created", "branch", branch.id, business_id)
-    db.commit()
+    with independent_photos(db) as copy_photo:
+        if source:
+            db.flush()
+            plan = CatalogCopy(db, source, branch, lock=True)
+            plan.apply(db, copy_photo)
+            audit(db, user, "branch.menu_copied", "branch", branch.id, business_id,
+                  {"source_branch_id": source.id}, branch_id=branch.id)
+            save_idempotent_response(db, "branch.create.with-menu", copy_key, business_id, {"branch_id": branch.id})
+        db.commit()
     return serialize_branch(branch)
+
+
+def catalog_source(db, user, business_id, source_id):
+    source = branch_for_user(db, user, source_id)
+    if source.business_id != business_id or not source.active or source.archived_at is not None:
+        raise HTTPException(422, "Elige una sucursal de origen activa del mismo negocio.")
+    return source
+
+
+def menu_copy_branches(db, user, target_id, source_id):
+    target = branch_for_user(db, user, target_id)
+    if not target.active or target.archived_at is not None or target_id == source_id:
+        raise HTTPException(422, "Elige dos sucursales activas distintas.")
+    source = catalog_source(db, user, target.business_id, source_id)
+    return source, target
+
+
+@api.get("/branches/{branch_id}/menu-copy", tags=["branches"])
+def preview_branch_menu_copy(
+    branch_id: int, source_branch_id: int,
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    db: Session = Depends(get_db),
+):
+    source, target = menu_copy_branches(db, user, branch_id, source_branch_id)
+    return CatalogCopy(db, source, target).preview()
+
+
+@api.post("/branches/{branch_id}/menu-copy", tags=["branches"])
+def apply_branch_menu_copy(
+    branch_id: int, payload: BranchMenuCopy,
+    user: AuthContext = Depends(require_roles("superadmin", "owner", "manager")),
+    db: Session = Depends(get_db),
+):
+    source, target = menu_copy_branches(db, user, branch_id, payload.source_branch_id)
+    lock_branches(db, source.id, target.id)
+    scope = f"branch.menu-copy:{source.id}:{target.id}"
+    previous = get_idempotent_response(db, scope, payload.preview_revision, target.business_id)
+    if previous:
+        return previous
+    plan = CatalogCopy(db, source, target, lock=True)
+    if plan.revision != payload.preview_revision:
+        raise HTTPException(409, "El catálogo cambió. Vuelve a revisar la vista previa.")
+    with independent_photos(db) as copy_photo:
+        plan.apply(db, copy_photo)
+        result = {"added": {key: len(rows) for key, rows in plan.preview()["add"].items()}}
+        audit(db, user, "branch.menu_copied", "branch", target.id, target.business_id,
+              {"source_branch_id": source.id, **result}, branch_id=target.id)
+        save_idempotent_response(db, scope, plan.revision, target.business_id, result)
+        db.commit()
+    return result
 
 
 @api.patch("/branches/{branch_id}", tags=["branches"])

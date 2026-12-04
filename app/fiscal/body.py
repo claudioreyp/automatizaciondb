@@ -271,7 +271,10 @@ def _create(snapshot, *, file_name, issue_time):
             or _decimal(snapshot["subtotal"], money=True) - discount_sum + delivery_fee != total):
         _closed()
     legal_name = _required(issuer["legal_name"])
-    registration_address = {"cbc:AddressTypeCode": _text("0000")}
+    establishment = issuer.get("establishment_code", "0000")
+    if not isinstance(establishment, str) or not re.fullmatch(r"[0-9]{4}", establishment):
+        _closed()
+    registration_address = {"cbc:AddressTypeCode": _text(establishment)}
     if issuer.get("address") or note:
         registration_address["cac:AddressLine"] = {"cbc:Line": _text(_required(issuer["address"]))}
     body = {"cbc:UBLVersionID": _text("2.1"), "cbc:CustomizationID": _text("2.0"),

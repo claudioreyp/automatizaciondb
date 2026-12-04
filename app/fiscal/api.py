@@ -95,6 +95,13 @@ async def save_owner_link(request: Request, response: Response, owner: AuthConte
     return await run_in_threadpool(owner_link.save_link, db, owner, FiscalSettings.from_env(), form)
 
 
+@router.put("/link/shared", response_model=owner_link.LinkStatus)
+def save_business_connection(body: owner_link.SharedLinkInput, response: Response,
+                             owner: AuthContext = Depends(fiscal_owner), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return owner_link.save_shared_link(db, owner, FiscalSettings.from_env(), body)
+
+
 @router.get("/development-sample")
 def development_sample(response: Response, document_type: Literal["03", "01"] = "03",
                        owner: AuthContext = Depends(fiscal_owner), db: Session = Depends(get_db)):
@@ -204,7 +211,7 @@ def receipt_printer(document_id: str, response: Response, user: AuthContext = De
 
 
 def pilot_ready(settings, issuer):
-    if not settings.matches_issuer(issuer) or not settings.production_issuance_enabled:
+    if not settings.matches_issuer(issuer) or not settings.production_issuance_enabled or issuer.business_regime_changed:
         return False
     try:
         issuer_credentials(issuer)
@@ -244,7 +251,10 @@ def settings_envelope(db, user):
     if configuration.hosted:
         issuer = service.issuer_for(db, user)
         configured = False
+        if configuration.commercial:
+            result["business_connections"] = owner_link.business_connections(db, user, issuer)
         if configuration.matches_issuer(issuer):
+            result["business_regime_changed"] = issuer.business_regime_changed
             try:
                 issuer_credentials(issuer)
                 configured = True

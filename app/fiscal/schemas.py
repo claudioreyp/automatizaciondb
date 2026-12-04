@@ -1,9 +1,14 @@
 """Local POS fiscal contracts. These are not APISUNAT documentBody schemas."""
 from decimal import Decimal
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+
+
+FISCAL_DOMICILE_CODE = "0000"
+EstablishmentCode = Annotated[str, StringConstraints(strict=True, strip_whitespace=False,
+                                                     min_length=4, max_length=4, pattern=r"^[0-9]{4}$")]
 
 
 class StrictModel(BaseModel):
@@ -35,6 +40,7 @@ class SettingsInput(StrictModel):
     ruc: str = Field(pattern=r"^\d{11}$")
     legal_name: str = Field(min_length=1, max_length=180)
     address: str = Field(default="", max_length=300)
+    establishment_code: EstablishmentCode = FISCAL_DOMICILE_CODE
     ubigeo: str = Field(default="", pattern=r"^(?:[0-9]{6})?$")
     currency: Literal["PEN"] = "PEN"
     tax_regime: Literal["NRUS", "RER", "RMT", "GENERAL"]
@@ -131,6 +137,7 @@ class IssuerSnapshot(StrictModel):
     ruc: str
     legal_name: str
     address: str
+    establishment_code: EstablishmentCode | None = None
     ubigeo: str
     currency: Literal["PEN"]
     tax_regime: Literal["NRUS", "RER", "RMT", "GENERAL"]
@@ -143,6 +150,7 @@ class IssuerSnapshot(StrictModel):
 
 
 class IssuerOutput(IssuerSnapshot):
+    establishment_code: EstablishmentCode
     id: int
     business_id: int
     branch_id: int
@@ -155,6 +163,15 @@ class CredentialStatus(StrictModel):
     environment: Literal["development", "production"] | None = None
 
 
+class BusinessFiscalConnection(StrictModel):
+    issuer_id: int
+    branch_name: str
+    legal_name: str
+    ruc: str
+    tax_regime: str
+    version: int
+
+
 class SettingsOutput(StrictModel):
     configured: bool
     issuer: IssuerOutput | None
@@ -162,6 +179,8 @@ class SettingsOutput(StrictModel):
     production_preview_enabled: bool = False
     first_production_accepted_at: str | None = None
     credential_status: CredentialStatus
+    business_connections: list[BusinessFiscalConnection] = Field(default_factory=list)
+    business_regime_changed: bool = False
 
 
 class ConceptSnapshot(StrictModel):

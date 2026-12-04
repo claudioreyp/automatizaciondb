@@ -1294,6 +1294,10 @@ def create_staff_member(
     if existing := _replay_staff_change(db, scope, key, resolved, signature):
         return existing
     normalized_email = payload.email.strip().lower() if payload.email else None
+    if {"cashier", "waiter", "dispatcher"}.intersection(payload.roles):
+        branches = set(payload.branch_ids)
+        if len(branches) != 1 or (user.branch_id is not None and branches != {user.branch_id}):
+            raise HTTPException(422, "Crea este miembro en la sucursal donde trabajará.")
     if normalized_email and db.scalar(
         select(StaffMember.id).where(
             StaffMember.business_id == resolved,

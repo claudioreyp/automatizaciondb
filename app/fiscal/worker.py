@@ -7,7 +7,7 @@ import os
 import random
 import secrets
 from sqlalchemy import select
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, selectinload
 from .config import FiscalSettings, PILOT_RUC, retry_delay
 from .models import FiscalArtifact, FiscalAttempt, FiscalDocument, FiscalEvent, FiscalIssuer, FiscalJob
 from .print_updates import notify_print_update
@@ -164,8 +164,9 @@ def run_once(session_factory, provider_factory=None, settings=None, *, artifacts
     job_id, digest, version, attempt_id, kind, document_id = claim
     with session_factory() as db:
         document = db.get(FiscalDocument, document_id)
-        # All required values are immutable scalar/snapshot fields; no transaction is held over HTTPS.
-        issuer = db.get(FiscalIssuer, document.issuer_id) if document.environment == "production" else None
+        # Load the verified connection before leaving the transaction for HTTPS.
+        issuer = (db.get(FiscalIssuer, document.issuer_id, options=[selectinload(FiscalIssuer.shared_issuer)])
+                  if document.environment == "production" else None)
         if issuer:
             db.expunge(issuer)
         db.expunge(document)
